@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 .venv/
 .playwright-browsers/
+.vercel/
 
 # Local account data, exports, and demo state
 data/
