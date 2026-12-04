@@ -5,7 +5,8 @@ import stat
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from core import Ledger, TZ, csv_cell, links_in, new_link, parse_accounts, valid_link, valid_password
+from core import (ACT_LABELS, LOGIN_LABELS, REG_LABELS, Ledger, TZ, csv_cell,
+                  links_in, new_link, parse_accounts, valid_link, valid_password)
 from link_import import delivery_page_url, valid_delivery_link
 
 
@@ -13,6 +14,12 @@ ROW = 'person@example.com----MAIL_SECRET----00000000-0000-0000-0000-000000000001
 
 
 class CoreTests(unittest.TestCase):
+    def test_displayed_stage_labels_are_three_clear_states(self):
+        self.assertEqual(set(REG_LABELS.values()), {'未检查', '未注册', '已注册'})
+        self.assertEqual(set(ACT_LABELS.values()), {'未检查', '未激活', '已激活'})
+        self.assertEqual(set(LOGIN_LABELS.values()), {'未检查', '待检查', '登录正常'})
+        self.assertEqual(REG_LABELS['submitted'], '未检查')
+
     def test_delivery_link_allowlist(self):
         good = 'https://mai.91kami.com/tq/#/cpd/detail?token=' + 'a' * 32
         direct = 'https://mai.91kami.com/cpd/' + 'a' * 32 + '.aspx'
@@ -171,6 +178,7 @@ class CoreTests(unittest.TestCase):
             row = ledger.get(accounts[0].email)
             self.assertEqual(row['status'], 'review')
             self.assertEqual(row['submitted_at'], stamp)
+            self.assertEqual(row['registration_status'], 'submitted')
             ledger.close()
 
     def test_lifecycle_progress_and_followup_guard(self):
@@ -205,6 +213,7 @@ class CoreTests(unittest.TestCase):
             db.commit(); db.close()
             ledger = Ledger(path)
             row = ledger.get('old@example.com')
+            self.assertEqual(row['registration_status'], 'confirmed')
             self.assertEqual(row['activation_status'], 'verified')
             self.assertEqual(row['login_status'], 'success')
             self.assertEqual(row['followup_status'], 'todo')

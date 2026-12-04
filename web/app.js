@@ -36,14 +36,20 @@ function node(tag, className, text) {
   return el;
 }
 
+function stageTone(label) {
+  if (['已注册','已激活','登录正常'].includes(label)) return 'phase-success';
+  if (label === '未检查') return 'phase-unknown';
+  return 'phase-pending';
+}
+
 function filteredRows() {
   const search = $('search').value.toLowerCase(), filter = $('filter').value;
   return state.rows.filter(r => {
     let matches = filter === 'all' || filter === r.status;
     if (filter === 'mail:usable') matches = r.mail_status === 'usable';
     if (filter === 'mail:unusable') matches = ['unusable','blocked','error'].includes(r.mail_status);
-    if (filter === 'registration:submitted') matches = ['submitted','existing'].includes(r.registration_status);
-    if (filter === 'activation:awaiting_email') matches = r.activation_status === 'awaiting_email';
+    if (filter === 'registration:submitted') matches = ['confirmed','existing'].includes(r.registration_status);
+    if (filter === 'activation:awaiting_email') matches = ['awaiting_email','link_opened'].includes(r.activation_status);
     if (filter === 'activation:verified') matches = ['activated','verified'].includes(r.activation_status);
     if (filter === 'login:success') matches = r.login_status === 'success';
     if (filter === 'followup:todo') matches = r.followup_status === 'todo';
@@ -78,9 +84,9 @@ function renderTable() {
     emailLine.append(node('div','email',r.email), openMail);
     emailCell.append(emailLine, node('div','note',r.note || (r.credential_loaded ? '等待进入队列' : '请导入四字段邮箱凭据，才能检查收信')));
     const mailCell = node('td'); mailCell.append(node('span',`badge phase-${r.mail_status}`,r.mail_label));
-    const registrationCell = node('td'); registrationCell.append(node('span',`badge phase-${r.registration_status}`,r.registration_label));
-    const activationCell = node('td'); activationCell.append(node('span',`badge phase-${r.activation_status}`,r.activation_label));
-    const loginCell = node('td'); loginCell.append(node('span',`badge phase-${r.login_status}`,r.login_label));
+    const registrationCell = node('td'); registrationCell.append(node('span',`badge ${stageTone(r.registration_label)}`,r.registration_label));
+    const activationCell = node('td'); activationCell.append(node('span',`badge ${stageTone(r.activation_label)}`,r.activation_label));
+    const loginCell = node('td'); loginCell.append(node('span',`badge ${stageTone(r.login_label)}`,r.login_label));
     const followupCell = node('td'); followupCell.append(node('span',`badge phase-${r.followup_status}`,r.followup_label));
     if (r.followup_note) followupCell.append(node('div','mini-note',r.followup_note));
     const followupActions = node('div','row-followup');
@@ -122,9 +128,9 @@ function render() {
   $('count-total').textContent = state.rows.length;
   $('count-loaded').textContent = `${state.rows.filter(r=>r.credential_loaded).length} 个已保存凭据`;
   $('count-mail').textContent = state.rows.filter(r=>r.mail_status==='usable').length;
-  $('count-registered').textContent = state.rows.filter(r=>['submitted','existing'].includes(r.registration_status)).length;
-  $('count-success').textContent = state.rows.filter(r=>r.status==='success').length;
-  $('run-status').textContent = state.mail_opening ? '正在打开对应邮箱的收件箱' : state.importing ? '正在读取提货链接并保存邮箱' : state.running ? (state.paused ? '已暂停 · 点击继续恢复' : `正在处理 ${state.current || '队列准备中'}`) : '就绪 · 可开始或继续队列';
+  $('count-registered').textContent = state.rows.filter(r=>['confirmed','existing'].includes(r.registration_status)).length;
+  $('count-success').textContent = state.rows.filter(r=>['activated','verified'].includes(r.activation_status)).length;
+  $('run-status').textContent = state.mail_opening ? '正在打开对应邮箱的收件箱' : state.importing ? '正在读取提货链接并保存邮箱' : state.running ? (state.paused ? '已暂停 · 点击继续恢复' : `${state.current_activity || '队列准备中'}${state.current ? ' · ' + state.current : ''}`) : '就绪 · 可开始或继续队列';
   for (const id of ['start','activate','import','import-link','delivery-link','file','accounts','timeout','interval','authorized','clear']) $(id).disabled = state.running || state.importing || state.mail_opening;
   for (const button of document.querySelectorAll('.column-check')) button.disabled = state.running || state.importing || state.mail_opening;
   for (const button of document.querySelectorAll('.open-mail')) button.disabled = state.demo || state.running || state.importing || state.mail_opening || button.dataset.loaded !== 'true';

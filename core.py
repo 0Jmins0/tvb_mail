@@ -26,16 +26,17 @@ MAIL_LABELS = {
     'unusable': '不可用', 'blocked': '已封禁', 'error': '检查失败',
 }
 REG_LABELS = {
-    'not_started': '未开始', 'form_ready': '资料已填写', 'captcha': '等待验证',
-    'submitted': '已提交', 'existing': '已有记录', 'review': '未确认', 'failed': '注册异常',
+    'not_started': '未检查', 'form_ready': '未注册', 'captcha': '未注册',
+    'submitted': '未检查', 'confirmed': '已注册', 'existing': '已注册',
+    'review': '未检查', 'failed': '未检查',
 }
 ACT_LABELS = {
-    'not_started': '未开始', 'awaiting_email': '等待邮件', 'link_opened': '已打开链接',
-    'verified': '已激活并登录', 'activated': '已激活', 'review': '需要核对', 'failed': '激活异常',
+    'not_started': '未检查', 'awaiting_email': '未激活', 'link_opened': '未激活',
+    'verified': '已激活', 'activated': '已激活', 'review': '未检查', 'failed': '未检查',
 }
 LOGIN_LABELS = {
-    'unknown': '未检查', 'checking': '检查中', 'success': '已登录',
-    'review': '需要核对', 'failed': '登录失败',
+    'unknown': '未检查', 'checking': '待检查', 'success': '登录正常',
+    'review': '待检查', 'failed': '待检查',
 }
 FOLLOWUP_LABELS = {
     'none': '无', 'todo': '待人工处理', 'done': '人工已完成', 'skipped': '已跳过',
@@ -188,6 +189,11 @@ class Ledger:
             self.db.execute("UPDATE tasks SET activation_status='review' WHERE status='review' AND activation_status='not_started'")
             self.db.execute("UPDATE tasks SET activation_status='verified', followup_status='todo' WHERE status='success' AND activation_status NOT IN ('activated','verified')")
             self.db.execute("UPDATE tasks SET login_status='success' WHERE activation_status='verified' AND login_status='unknown'")
+            # A submission claim alone does not prove the site accepted registration.
+            self.db.execute("""UPDATE tasks SET registration_status='confirmed'
+                WHERE registration_status='submitted' AND
+                (status IN ('awaiting_email','success')
+                 OR activation_status IN ('activated','verified'))""")
 
     def add(self, accounts):
         with self.lock, self.db:

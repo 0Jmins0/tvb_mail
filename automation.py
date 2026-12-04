@@ -334,12 +334,19 @@ class Engine:
         self.ledger, self.notify, self.runtime_factory = ledger, notify, runtime_factory
         self.control = Control()
         self.current = None
+        self.activity = ''
+
+    def announce(self, email, status, message):
+        self.activity = message
+        self.notify(email, status, message)
 
     def update(self, email, status, note='', verified_by=''):
         self.ledger.set(email, status, note, verified_by=verified_by)
-        self.notify(email, status, note)
+        self.announce(email, status, note)
 
     def check(self, accounts, stage, password, interval=1):
+        stage_name = {'mail': '邮箱状态', 'registration': '注册',
+                      'activation': '激活', 'login': '登录'}
         try:
             with self.runtime_factory() as runtime:
                 for index, account in enumerate(accounts):
@@ -351,20 +358,30 @@ class Engine:
                         task = runtime.task(account, self.control)
                         if stage == 'login':
                             self.ledger.progress(account.email, login='checking')
+                            self.announce(account.email, 'checking_login', '正在打开 TVB 登录页并检查登录结果。')
                             confirmed = task.check_login(password)
                             value, note = ('success', 'TVB 页面显示匹配邮箱及登出控件。') if confirmed else (
                                 'review', '登录页面未能明确确认结果，请人工核对。')
                             self.ledger.progress(account.email, login=value)
                         else:
+                            stage_action = {
+                                'mail': '正在导入邮箱并检查收件箱及垃圾箱。',
+                                'registration': '正在检查邮箱内的 TVB 注册记录。',
+                                'activation': '正在查找对应的 TVB 激活邮件。',
+                            }[stage]
+                            self.announce(account.email, f'checking_{stage}', stage_action)
                             _, has_history = task.prepare_mail()
                             self.ledger.progress(account.email, mail='usable')
                             if stage == 'mail':
                                 note = '邮箱工具可查看收件箱和垃圾箱。'
                             elif stage == 'registration':
                                 row = self.ledger.get(account.email)
-                                value = 'submitted' if row['submitted_at'] else ('existing' if has_history else 'review')
+                                value = ('confirmed' if row['registration_status'] == 'confirmed' else
+                                         'existing' if has_history else
+                                         'submitted' if row['submitted_at'] else 'review')
                                 self.ledger.progress(account.email, registration=value)
-                                note = ('已有本工具提交记录。' if row['submitted_at'] else
+                                note = ('此前已确认注册提交。' if value == 'confirmed' else
+                                        '已有本工具提交记录；尚未确认 TVB 是否接受。' if row['submitted_at'] else
                                         '发现 TVB 注册确认邮件。' if has_history else
                                         '未发现 TVB 确认邮件，无法据此判定未注册。')
                             else:
@@ -377,6 +394,7 @@ class Engine:
                                 else:
                                     link = task.wait_link(set(), row['submitted_at'], 30)
                                     self.ledger.progress(account.email, activation='link_opened')
+                                    self.announce(account.email, 'activating', '已找到激活邮件，正在打开激活链接。')
                                     confirmed = task.activate(link)
                                     if confirmed:
                                         self.ledger.progress(account.email, activation='activated')
@@ -388,7 +406,7 @@ class Engine:
                                         self.ledger.progress(account.email, activation='review')
                                         note = '激活页面未明确显示成功，请人工核对。'
                         self.ledger.note(account.email, note)
-                        self.notify(account.email, 'checked', note)
+                        self.announce(account.email, 'checked', f'{stage_name[stage]}检查完成：{note}')
                     except TaskIssue as exc:
                         note = str(exc)
                         if stage == 'mail':
@@ -402,16 +420,17 @@ class Engine:
                         else:
                             self.ledger.progress(account.email, login='failed' if '拒绝登录密码' in note else 'review')
                         self.ledger.note(account.email, note)
-                        self.notify(account.email, 'checked', note)
+                        self.announce(account.email, 'checked', f'{stage_name[stage]}检查未完成：{note}')
                         if exc.halt_batch:
                             break
                     except Skipped:
-                        self.notify(account.email, 'checked', '用户跳过此项检查。')
+                        self.announce(account.email, 'checked', '用户跳过此项检查。')
                     finally:
                         if task:
                             task.close()
                         self.current = None
                     if index + 1 < len(accounts):
+                        self.announce('', 'interval', f'等待 {interval:g} 秒后检查下一个账号。')
                         self.control.sleep(interval)
         except Cancelled:
             pass
@@ -419,6 +438,7 @@ class Engine:
             self.notify('', 'error', '阶段检查中断；请核对浏览器和任务状态。')
         finally:
             self.current = None
+            self.activity = ''
             self.notify('', 'finished', '本轮阶段检查已结束。')
 
     def run(self, accounts, password, mode='new', timeout=180, interval=20):
@@ -437,7 +457,7 @@ class Engine:
                     task, phase = None, 'checking'
                     try:
                         self.ledger.progress(account.email, mail='checking')
-                        self.update(account.email, 'checking', '正在导入并检查收件箱及垃圾箱。')
+                        self.update(account.email, 'checking', '正在导入邮箱并检查收件箱及垃圾箱。')
                         task = runtime.task(account, self.control)
                         old, has_history = task.prepare_mail()
                         self.ledger.progress(account.email, mail='usable')
@@ -447,27 +467,29 @@ class Engine:
                                 self.update(account.email, 'existing', '邮箱已有 TVB 注册确认邮件，未重复注册。')
                                 continue
                             self.ledger.progress(account.email, registration='form_ready')
-                            self.update(account.email, 'filling', '自动填写注册资料。')
+                            self.update(account.email, 'filling', '正在填写 TVB 注册资料。')
                             task.fill_registration(password)
                             if not task.captcha_ready():
                                 self.ledger.progress(account.email, registration='captcha')
-                                self.update(account.email, 'human', '请在任务浏览器完成人机验证；通过后自动继续。')
+                                self.update(account.email, 'human', '等待人工验证：请在 TVB 页面完成验证，通过后自动继续。')
                                 while not task.captcha_ready():
                                     self.control.sleep(.5, getattr(task, 'tvb', None))
                             self.control.checkpoint()
                             stamp = self.ledger.claim_submission(account.email)
                             self.ledger.progress(account.email, registration='submitted')
                             phase = 'submitting'
-                            self.notify(account.email, 'submitting', '正在提交一次注册请求。')
+                            self.announce(account.email, 'submitting', '正在提交 TVB 注册请求。')
                             task.submit()
+                            self.ledger.progress(account.email, registration='confirmed')
                         else:
                             stamp, old = row['submitted_at'], set()
                         phase = 'awaiting_email'
-                        self.ledger.progress(account.email, registration='submitted', activation='awaiting_email')
-                        self.update(account.email, phase, '已发送验证邮件；自动检查收件箱及垃圾箱。')
+                        self.ledger.progress(account.email, activation='awaiting_email')
+                        self.update(account.email, phase, '正在等待激活邮件并检查收件箱及垃圾箱。')
                         link = task.wait_link(old, stamp, timeout)
+                        self.ledger.progress(account.email, registration='confirmed')
                         phase = 'activating'
-                        self.update(account.email, phase, '已找到对应激活邮件，正在打开。')
+                        self.update(account.email, phase, '已找到对应激活邮件，正在打开激活链接。')
                         confirmed = task.activate(link)
                         self.ledger.progress(account.email, activation='link_opened')
                         if confirmed:
@@ -480,7 +502,7 @@ class Engine:
                             self.ledger.progress(account.email, activation='review')
                             self.update(account.email, 'review', '已打开激活链接，页面未明确显示成功；请核对激活结果。')
                             # Keep this page available until the user elects to move on.
-                            self.notify(account.email, 'review', '自动成功判定不满足，保留页面供核对。')
+                            self.announce(account.email, 'review', '等待人工核对激活结果，页面已保留。')
                             while True:
                                 self.control.sleep(.5, getattr(task, 'tvb', None))
                     except Skipped:
@@ -528,6 +550,7 @@ class Engine:
                         self.current = None
                     if index + 1 < len(accounts):
                         self.control.skip.clear()
+                        self.announce('', 'interval', f'等待 {interval:g} 秒后处理下一个账号。')
                         self.control.sleep(interval)
         except Cancelled:
             pass
@@ -535,6 +558,7 @@ class Engine:
             self.notify('', 'error', '浏览器无法启动或任务状态无法保存。请检查安装和目录权限。')
         finally:
             self.current = None
+            self.activity = ''
             password = None
             self.notify('', 'finished', '本轮任务已结束。')
 

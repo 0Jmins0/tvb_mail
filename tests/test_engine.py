@@ -98,7 +98,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.runtime.submissions, 2)
         self.assertTrue(all(r['status']=='success' for r in self.ledger.rows()))
         self.assertTrue(all(r['mail_status']=='usable' for r in self.ledger.rows()))
-        self.assertTrue(all(r['registration_status']=='submitted' for r in self.ledger.rows()))
+        self.assertTrue(all(r['registration_status']=='confirmed' for r in self.ledger.rows()))
         self.assertTrue(all(r['activation_status']=='activated' for r in self.ledger.rows()))
         self.assertTrue(all(r['followup_status']=='todo' for r in self.ledger.rows()))
         self.run_sync()
@@ -127,8 +127,17 @@ class EngineTests(unittest.TestCase):
         self.runtime.submission_error = True
         self.run_sync([self.accounts[0]])
         self.assertEqual(self.ledger.get(self.accounts[0].email)['status'], 'review')
+        self.assertEqual(self.ledger.get(self.accounts[0].email)['registration_status'], 'submitted')
         self.run_sync([self.accounts[0]])
         self.assertEqual(self.runtime.submissions, 1)
+
+    def test_stage_check_logs_its_current_action(self):
+        self.engine.check([self.accounts[0]], 'registration', 'Example123', interval=0)
+        messages = [event[2] for event in self.events]
+        self.assertTrue(any('正在检查邮箱内的 TVB 注册记录' in message for message in messages))
+        self.assertTrue(any('注册检查完成' in message for message in messages))
+        self.assertEqual(self.ledger.get(self.accounts[0].email)['registration_status'], 'review')
+        self.assertEqual(self.engine.activity, '')
 
     def test_resume_activation_without_registration(self):
         self.runtime.mail_error = True

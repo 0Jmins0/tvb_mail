@@ -60,6 +60,7 @@ class Service:
                     'operation': self.operation,
                     'paused': bool(self.engine and self.engine.control.pause.is_set()),
                     'current': self.engine.current if self.engine else None,
+                    'current_activity': self.engine.activity if self.engine else '',
                     'rows': rows, 'events': list(self.events)}
 
     def import_text(self, text):
@@ -133,7 +134,7 @@ class Service:
                 raise ValueError('当前账号状态不适合此操作；已提交的账号不会再次注册，可尝试“继续待激活账号”。')
             runtime_factory = DemoRuntime if self.demo else lambda: BrowserRuntime(self.dashboard_url, self.cdp_endpoint)
             self.engine = Engine(self.ledger, self.event, runtime_factory)
-            self.operation = 'register'
+            self.operation = 'activation' if mode == 'activation' else 'register'
             self.worker = threading.Thread(target=self.engine.run, args=(accounts, password),
                 kwargs={'mode': mode, 'timeout': timeout, 'interval': .3 if self.demo else interval}, daemon=True)
             self.worker.start()
