@@ -1,0 +1,183 @@
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from automation import Engine, TaskIssue
+from core import Ledger, parse_accounts
+
+
+class FakeTask:
+    def __init__(self, runtime, account, control):
+        self.runtime, self.account, self.control = runtime, account, control
+
+    def close(self):
+        self.runtime.closed += 1
+
+    def prepare_mail(self):
+        if self.runtime.issue:
+            raise self.runtime.issue
+        return {'https://id.tvb.com/tc/email/verify/old'}, self.runtime.history
+
+    def fill_registration(self, password):
+        pass
+
+    def captcha_ready(self):
+        self.control.checkpoint()
+        return self.runtime.captcha.is_set()
+
+    def submit(self):
+        self.runtime.submissions += 1
+        if self.runtime.submission_error:
+            raise TaskIssue('提交结果不明。')
+
+    def wait_link(self, old, stamp, timeout):
+        self.runtime.wait_calls.append((old, stamp))
+        if self.runtime.mail_error:
+            raise TaskIssue('邮件等待超时。')
+        return 'https://id.tvb.com/tc/email/verify/new'
+
+    def activate(self, link):
+        self.runtime.activations += 1
+        return self.runtime.activation_confirmed
+
+
+class FakeRuntime:
+    def __init__(self):
+        self.captcha = threading.Event()
+        self.captcha.set()
+        self.submissions = self.activations = self.closed = 0
+        self.wait_calls = []
+        self.issue = None
+        self.history = self.submission_error = self.mail_error = False
+        self.activation_confirmed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+    def task(self, account, control):
+        return FakeTask(self, account, control)
+
+
+class EngineTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.ledger = Ledger(Path(self.temp.name)/'tasks.db')
+        self.accounts, _ = parse_accounts('\n'.join(f'p{i}@example.com----SECRET----00000000-0000-0000-0000-000000000001----TOKEN' for i in range(2)))
+        self.ledger.add(self.accounts)
+        self.runtime = FakeRuntime()
+        self.events = []
+        self.engine = Engine(self.ledger, lambda *x:self.events.append(x), lambda:self.runtime)
+        self.thread = None
+
+    def tearDown(self):
+        if self.thread and self.thread.is_alive():
+            self.engine.control.stop.set()
+            self.engine.control.pause.clear()
+            self.thread.join(3)
+        self.ledger.close()
+        self.temp.cleanup()
+
+    def run_sync(self, accounts=None, mode='new'):
+        self.engine.run(accounts or self.accounts, 'Example123', mode=mode, interval=0)
+
+    def wait_status(self, status):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if self.ledger.get(self.accounts[0].email)['status'] == status:
+                return
+            time.sleep(.01)
+        self.fail('State not reached: '+status)
+
+    def test_complete_queue_and_no_double_submit(self):
+        self.run_sync()
+        self.assertEqual(self.runtime.submissions, 2)
+        self.assertTrue(all(r['status']=='success' for r in self.ledger.rows()))
+        self.assertTrue(all(r['mail_status']=='usable' for r in self.ledger.rows()))
+        self.assertTrue(all(r['registration_status']=='submitted' for r in self.ledger.rows()))
+        self.assertTrue(all(r['activation_status']=='activated' for r in self.ledger.rows()))
+        self.assertTrue(all(r['followup_status']=='todo' for r in self.ledger.rows()))
+        self.run_sync()
+        self.assertEqual(self.runtime.submissions, 2)
+
+    def test_mail_precheck_failure_never_submits(self):
+        self.runtime.issue = TaskIssue('邮箱封禁。')
+        self.run_sync()
+        self.assertEqual(self.runtime.submissions, 0)
+        self.assertTrue(all(r['status']=='failed' for r in self.ledger.rows()))
+        self.assertTrue(all(r['mail_status']=='blocked' for r in self.ledger.rows()))
+
+    def test_site_block_stops_whole_batch(self):
+        self.runtime.issue = TaskIssue('网站限制请求。', halt_batch=True)
+        self.run_sync()
+        self.assertEqual(self.ledger.get(self.accounts[1].email)['status'], 'queued')
+        self.assertEqual(self.runtime.closed, 1)
+
+    def test_existing_mail_is_not_registered_again(self):
+        self.runtime.history = True
+        self.run_sync()
+        self.assertEqual(self.runtime.submissions, 0)
+        self.assertTrue(all(r['status']=='existing' for r in self.ledger.rows()))
+
+    def test_uncertain_submit_is_never_retried(self):
+        self.runtime.submission_error = True
+        self.run_sync([self.accounts[0]])
+        self.assertEqual(self.ledger.get(self.accounts[0].email)['status'], 'review')
+        self.run_sync([self.accounts[0]])
+        self.assertEqual(self.runtime.submissions, 1)
+
+    def test_resume_activation_without_registration(self):
+        self.runtime.mail_error = True
+        self.run_sync([self.accounts[0]])
+        row = self.ledger.get(self.accounts[0].email)
+        self.assertEqual(row['status'], 'awaiting_email')
+        stamp = row['submitted_at']
+        self.runtime.mail_error = False
+        self.run_sync([self.accounts[0]], mode='activation')
+        self.assertEqual(self.runtime.submissions, 1)
+        self.assertEqual(self.runtime.wait_calls[-1], (set(),stamp))
+        self.assertEqual(self.ledger.get(self.accounts[0].email)['status'], 'success')
+
+    def test_captcha_pause_and_stop_before_submission(self):
+        self.runtime.captcha.clear()
+        self.thread = threading.Thread(target=self.run_sync)
+        self.thread.start()
+        self.wait_status('human')
+        self.engine.control.pause.set()
+        self.runtime.captcha.set()
+        time.sleep(.6)
+        self.assertEqual(self.runtime.submissions, 0)
+        self.engine.control.stop.set()
+        self.thread.join(3)
+        self.assertFalse(self.thread.is_alive())
+        self.assertEqual(self.runtime.submissions, 0)
+        self.assertEqual(self.ledger.get(self.accounts[1].email)['status'], 'queued')
+
+    def test_open_activation_is_not_success(self):
+        self.runtime.activation_confirmed = False
+        self.thread = threading.Thread(target=self.run_sync, args=([self.accounts[0]],))
+        self.thread.start()
+        self.wait_status('review')
+        self.assertNotEqual(self.ledger.get(self.accounts[0].email)['status'], 'success')
+        self.engine.control.skip.set()
+        self.thread.join(3)
+        self.assertEqual(self.ledger.get(self.accounts[0].email)['status'], 'review')
+
+    def test_user_confirmation_is_preserved_on_skip(self):
+        self.runtime.activation_confirmed = False
+        self.thread = threading.Thread(target=self.run_sync, args=([self.accounts[0]],))
+        self.thread.start()
+        self.wait_status('review')
+        self.ledger.set(self.accounts[0].email, 'success', '用户确认', verified_by='user')
+        self.engine.control.skip.set()
+        self.thread.join(3)
+        row = self.ledger.get(self.accounts[0].email)
+        self.assertEqual((row['status'],row['verified_by']), ('success','user'))
+
+
+if __name__ == '__main__':
+    unittest.main()

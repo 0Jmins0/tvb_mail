@@ -1,0 +1,27 @@
+table { min-width: 890px; }
+th:nth-child(2) { width: 210px; }
+th:nth-child(3), th:nth-child(4), th:nth-child(5), th:nth-child(6) { width: 100px; }
+th:nth-child(7) { width: 145px; }
+th:nth-child(8) { width: 65px; }
+.email-line { display: flex; align-items: flex-start; gap: 4px; flex-wrap: wrap; }
+.email-line .email { flex: 1 1 110px; }
+.open-mail { padding: 3px 5px; border: 1px solid #d9e2ea; background: #fff; color: #395069; font-size: 10px; white-space: nowrap; }
+.column-check { display: block; margin-top: 5px; padding: 3px 5px; border: 1px solid #d9e2ea; background: #fff; color: #395069; font-size: 10px; white-space: nowrap; }
+.mini-note { margin-top: 6px; color: #7c8d9d; font-size: 9px; line-height: 1.5; overflow-wrap: anywhere; }
+.row-followup { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.row-followup button { padding: 3px 5px; font-size: 10px; }
+.row-followup label { display: inline-flex; align-items: center; gap: 3px; font-size: 10px; white-space: nowrap; }
+.lifecycle-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; padding: 9px 18px; border-top: 1px solid var(--line); color: #8293a3; font-size: 10px; }
+.lifecycle-actions button { font-size: 10px; }
+.badge.phase-usable, .badge.phase-activated, .badge.phase-verified, .badge.phase-done { background: #e9f7f1; color: #20846a; }
+.badge.phase-checking, .badge.phase-form_ready, .badge.phase-submitted, .badge.phase-link_opened { background: #edf3ff; color: #4679c9; }
+.badge.phase-blocked, .badge.phase-unusable, .badge.phase-error, .badge.phase-failed { background: #fff0f1; color: #b65b68; }
+.badge.phase-captcha, .badge.phase-awaiting_email, .badge.phase-review, .badge.phase-existing, .badge.phase-todo { background: #fff5df; color: #a87b24; }
+@media (max-width: 1050px) {
+  th:nth-child(4), td:nth-child(4) { display: table-cell; }
+}
+@media (max-width: 570px) {
+  .lifecycle-actions { padding-left: 10px; padding-right: 10px; }
+  .toolbar { flex-direction: column; }
+  .toolbar select { width: 100%; }
+}

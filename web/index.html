@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>TVB 批量注册 · 本地工作台</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/lifecycle.css"><script src="/app.js" defer></script></head>
+<body>
+<header><div class="brand"><span class="mark">T</span><div><h1>TVB 批量注册</h1><p>本地工作台 <span class="sep">/</span> 注册、收信、激活</p></div></div><div class="header-right"><span class="local"><i></i><span id="connection">正在连接</span></span><button id="exit" class="quiet">退出工具</button></div></header>
+<main>
+ <div id="demo-banner" class="demo" hidden>模拟演示模式 · 使用虚构数据，不会连接邮箱工具或创建真实账号。</div>
+ <section class="intro"><div><p class="eyebrow">ACCOUNT WORKSPACE</p><h2>把注册流程交给队列。</h2><p>导入邮箱后顺序处理。需要人机验证时，切到同窗口的 TVB 标签页完成，工具会自动继续。</p></div><button id="export" class="secondary">↓ 导出结果</button></section>
+ <section class="stats" aria-label="任务统计"><article><span>任务总数</span><strong id="count-total">0</strong><small id="count-loaded">0 个已加载凭据</small></article><article><span>邮箱可用</span><strong id="count-mail" class="green">0</strong><small>已完成收件箱检查</small></article><article><span>注册已提交</span><strong id="count-registered">0</strong><small>包含已有注册记录</small></article><article><span>已激活</span><strong id="count-success" class="green">0</strong><small>页面确认或用户确认</small></article></section>
+ <section id="attention" class="attention" hidden aria-live="polite"><div><strong id="attention-title"></strong><p id="attention-text"></p></div><div class="button-row"><button id="focus" class="secondary">显示 TVB 标签页</button><button id="demo-continue" class="primary" hidden>演示：验证通过</button><button id="confirm-success" class="primary" hidden>我已确认激活</button><button id="skip" class="secondary">跳过当前账号</button></div></section>
+ <div class="workspace">
+  <aside>
+   <section class="card"><div class="section-head"><h3><span>01</span> 导入邮箱</h3><span class="muted">每次最多 5,000 个</span></div>
+    <p class="help">选择 TXT 文件或粘贴内容。每行一个邮箱；按邮箱去重后保存到本机，下次启动自动加载。</p>
+    <label for="delivery-link" class="field-label">从提货链接导入</label><input id="delivery-link" type="url" autocomplete="off" spellcheck="false" placeholder="粘贴 91kami 的 .aspx 或详情页链接"><button id="import-link" class="secondary wide" type="button">读取链接内全部邮箱并导入</button><p class="help">链接不会保存；仅将读取到的四字段邮箱资料去重后保存到本机。</p>
+    <label class="file-drop" id="drop-zone" for="file"><span class="upload-icon">↑</span><strong>选择文件，或拖到这里</strong><small>UTF-8 · TXT · 最大 12 MB</small></label><input id="file" type="file" accept=".txt,text/plain" hidden>
+    <label for="accounts" class="field-label">或粘贴邮箱资料</label><textarea id="accounts" rows="5" spellcheck="false" autocomplete="off" placeholder="邮箱----邮箱密码----Client ID----刷新令牌"></textarea>
+    <div class="import-footer"><span id="file-name" class="muted">凭据保存在本机数据库</span><button id="import" class="secondary">导入队列</button></div><p id="import-result" class="help success-text" aria-live="polite"></p>
+   </section>
+   <section class="card"><div class="section-head"><h3><span>02</span> 注册设置</h3></div>
+    <label for="password" class="field-label">统一 TVB 密码</label><div class="password-wrap"><input id="password" type="text" readonly aria-label="统一 TVB 密码"><button id="copy-password" aria-label="复制统一 TVB 密码" type="button">复制</button></div>
+    <div class="field-grid"><div><label for="timeout" class="field-label">收信超时（秒）</label><input id="timeout" type="number" min="30" max="900" value="180"></div><div><label for="interval" class="field-label">账号间隔（秒）</label><input id="interval" type="number" min="10" max="300" value="20"></div></div>
+    <label class="consent"><input id="authorized" type="checkbox"><span>我有权使用这些邮箱，已满 18 岁并同意 <a href="https://id.tvb.com/tc/webview/tnc" target="_blank" rel="noopener noreferrer">TVB 服务条款</a>；授权本批次提交注册并处理激活邮件。</span></label>
+    <p class="help">邮箱资料将逐个导入 app.wyx66.com；注册邮箱及统一密码提交给 TVB。人机验证由你完成。</p>
+    <button id="start" class="primary wide">开始批量注册 <span>→</span></button><button id="activate" class="secondary wide">继续待激活账号</button>
+    <p class="help">未选择账号时，处理所有符合条件的任务。曾提交过的邮箱不会重复注册。</p>
+   </section>
+  </aside>
+  <div class="right-column">
+   <section class="card queue-card"><div class="section-head queue-head"><div><h3><span>03</span> 任务队列</h3><p id="run-status" class="help">等待开始</p></div><div class="button-row"><button id="pause" class="secondary" disabled>暂停</button><button id="stop" class="danger" disabled>停止</button></div></div>
+    <div class="toolbar"><label class="search"><span>⌕</span><input id="search" type="search" placeholder="搜索邮箱" aria-label="搜索邮箱"></label><select id="filter" aria-label="筛选状态"><option value="all">全部状态</option><option value="queued">等待处理</option><option value="mail:usable">邮箱可用</option><option value="mail:unusable">邮箱不可用/封禁</option><option value="registration:submitted">注册已提交</option><option value="activation:awaiting_email">等待激活邮件</option><option value="activation:verified">已激活</option><option value="login:success">已登录</option><option value="followup:todo">后续待人工处理</option><option value="attention">需要关注</option><option value="unloaded">未加载凭据</option></select></div>
+    <div class="table-scroll"><table><thead><tr><th class="check-cell"><input id="select-page" type="checkbox" aria-label="选择本页账号"></th><th>邮箱 / 最新说明</th><th>邮箱状态 <button type="button" class="column-check" data-stage="mail">检查状态</button></th><th>注册 <button type="button" class="column-check" data-stage="registration">检查注册</button></th><th>激活 <button type="button" class="column-check" data-stage="activation">检查激活</button></th><th>登录 <button type="button" class="column-check" data-stage="login">检查登录</button></th><th>后续人工任务</th><th>凭据</th></tr></thead><tbody id="tasks"></tbody></table><div id="empty" class="empty"><span>▤</span><h4>队列准备好了</h4><p>导入邮箱资料，然后点击“开始批量注册”。</p></div></div>
+    <div class="lifecycle-actions"><span>选中已激活账号：</span><button id="followup-todo" class="quiet">设为后续待办</button><button id="followup-done" class="quiet">标记人工已完成</button><button id="followup-skip" class="quiet">跳过后续任务</button></div>
+    <div class="table-footer"><span id="selected-count">已选择 0 个</span><div class="button-row"><button id="prev" class="quiet">上一页</button><span id="page-label">1 / 1</span><button id="next" class="quiet">下一页</button></div></div>
+   </section>
+   <section class="card log-card"><div class="section-head"><h3>运行记录</h3><span class="muted">不记录密码或令牌</span></div><div id="logs" role="log" aria-live="off"><p class="help">操作记录会显示在这里。</p></div></section>
+  </div>
+ </div>
+ <footer><span>进度和邮箱凭据保存在本机 · 重启自动加载</span><button id="clear" class="quiet">删除已保存的邮箱凭据</button></footer>
+</main><div id="toast" class="toast" hidden role="alert"></div>
+</body></html>
