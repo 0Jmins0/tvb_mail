@@ -344,7 +344,7 @@ class Engine:
         self.ledger.set(email, status, note, verified_by=verified_by)
         self.announce(email, status, note)
 
-    def check(self, accounts, stage, password, interval=1):
+    def check(self, accounts, stage, password, interval=1, between_accounts=None):
         stage_name = {'mail': '邮箱状态', 'registration': '注册',
                       'activation': '激活', 'login': '登录'}
         try:
@@ -429,6 +429,8 @@ class Engine:
                         if task:
                             task.close()
                         self.current = None
+                    if between_accounts:
+                        between_accounts()
                     if index + 1 < len(accounts):
                         self.announce('', 'interval', f'等待 {interval:g} 秒后检查下一个账号。')
                         self.control.sleep(interval)
@@ -441,7 +443,65 @@ class Engine:
             self.activity = ''
             self.notify('', 'finished', '本轮阶段检查已结束。')
 
-    def run(self, accounts, password, mode='new', timeout=180, interval=20):
+    def resume_human(self, account, password, timeout=300):
+        """Run one explicitly selected CAPTCHA task, then check activation serially."""
+        row = self.ledger.get(account.email)
+        if not row or row['status'] != 'human' or row['submitted_at']:
+            return False
+        self.current = account.email
+        self.control.demo_continue.clear()
+        task = None
+        submitted = False
+        try:
+            with self.runtime_factory() as runtime:
+                try:
+                    self.update(account.email, 'human', '正在打开此账号的 TVB 注册页，请完成人机验证。')
+                    task = runtime.task(account, self.control)
+                    task.fill_registration(password)
+                    self.announce(account.email, 'human', '等待人工完成人机验证；完成后自动提交一次注册。')
+                    deadline = time.monotonic() + timeout
+                    while not task.captcha_ready():
+                        self.control.checkpoint(getattr(task, 'tvb', None))
+                        if time.monotonic() >= deadline:
+                            self.update(account.email, 'human', '等待人机验证超时；点击验证入口可再次打开。')
+                            return False
+                        self.control.sleep(.5, getattr(task, 'tvb', None))
+                    self.control.checkpoint(getattr(task, 'tvb', None))
+                    self.ledger.claim_submission(account.email)
+                    self.ledger.progress(account.email, registration='submitted')
+                    self.announce(account.email, 'submitting', '人机验证已完成，正在提交一次 TVB 注册请求。')
+                    task.submit()
+                    self.ledger.progress(account.email, registration='confirmed', activation='awaiting_email')
+                    self.update(account.email, 'awaiting_email', '注册页面已确认提交；正在关闭页面并排队检查激活。')
+                    submitted = True
+                finally:
+                    if task:
+                        task.close()
+        except Skipped:
+            self.update(account.email, 'human', '用户跳过本次人机验证；可点击入口再次继续。')
+        except Cancelled:
+            current = self.ledger.get(account.email)
+            status = 'review' if current['submitted_at'] else 'human'
+            self.update(account.email, status, '用户停止；保留当前进度，未重复提交。')
+            raise
+        except TaskIssue as exc:
+            current = self.ledger.get(account.email)
+            status = 'review' if current['submitted_at'] else 'human'
+            self.update(account.email, status, str(exc))
+            if exc.halt_batch:
+                self.control.stop.set()
+        except Exception:
+            current = self.ledger.get(account.email)
+            status = 'review' if current['submitted_at'] else 'human'
+            self.update(account.email, status, '页面或连接异常；保留进度，未自动重试。')
+        finally:
+            self.current = None
+        if submitted and not self.control.stop.is_set():
+            self.announce(account.email, 'activation_queued', '注册页面已关闭；正在串行检查激活邮件。')
+            self.check([account], 'activation', password, interval=0)
+        return submitted
+
+    def run(self, accounts, password, mode='new', timeout=180, interval=20, between_accounts=None):
         try:
             with self.runtime_factory() as runtime:
                 for index, account in enumerate(accounts):
@@ -454,7 +514,7 @@ class Engine:
                         continue
                     if mode == 'activation' and (not row['submitted_at'] or row['status'] not in ('awaiting_email', 'review')):
                         continue
-                    task, phase = None, 'checking'
+                    task, phase, waiting_human = None, 'checking', False
                     try:
                         self.ledger.progress(account.email, mail='checking')
                         self.update(account.email, 'checking', '正在导入邮箱并检查收件箱及垃圾箱。')
@@ -471,9 +531,9 @@ class Engine:
                             task.fill_registration(password)
                             if not task.captcha_ready():
                                 self.ledger.progress(account.email, registration='captcha')
-                                self.update(account.email, 'human', '等待人工验证：请在 TVB 页面完成验证，通过后自动继续。')
-                                while not task.captcha_ready():
-                                    self.control.sleep(.5, getattr(task, 'tvb', None))
+                                self.update(account.email, 'human', '待人机验证：已跳过此账号；点击账号旁的验证入口后继续。')
+                                waiting_human = True
+                                continue
                             self.control.checkpoint()
                             stamp = self.ledger.claim_submission(account.email)
                             self.ledger.progress(account.email, registration='submitted')
@@ -548,6 +608,13 @@ class Engine:
                         if task:
                             task.close()
                         self.current = None
+                        if waiting_human:
+                            if between_accounts:
+                                between_accounts()
+                            if index + 1 < len(accounts):
+                                self.control.sleep(interval)
+                    if between_accounts:
+                        between_accounts()
                     if index + 1 < len(accounts):
                         self.control.skip.clear()
                         self.announce('', 'interval', f'等待 {interval:g} 秒后处理下一个账号。')

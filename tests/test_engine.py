@@ -151,20 +151,28 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.runtime.wait_calls[-1], (set(),stamp))
         self.assertEqual(self.ledger.get(self.accounts[0].email)['status'], 'success')
 
-    def test_captcha_pause_and_stop_before_submission(self):
+    def test_captcha_skips_account_and_resumes_only_selected_account(self):
         self.runtime.captcha.clear()
-        self.thread = threading.Thread(target=self.run_sync)
-        self.thread.start()
-        self.wait_status('human')
-        self.engine.control.pause.set()
+        self.run_sync()
+        self.assertTrue(all(row['status'] == 'human' for row in self.ledger.rows()))
+        self.assertEqual(self.runtime.submissions, 0)
+        self.assertTrue(any('已跳过此账号' in event[2] for event in self.events))
         self.runtime.captcha.set()
-        time.sleep(.6)
+        self.assertTrue(self.engine.resume_human(self.accounts[0], 'Example123', timeout=1))
+        self.assertEqual(self.runtime.submissions, 1)
+        self.assertEqual(self.ledger.get(self.accounts[0].email)['status'], 'success')
+        self.assertEqual(self.ledger.get(self.accounts[1].email)['status'], 'human')
+        self.assertFalse(self.engine.resume_human(self.accounts[0], 'Example123', timeout=1))
+        self.assertEqual(self.runtime.submissions, 1)
+
+    def test_human_verification_timeout_keeps_account_pending(self):
+        self.runtime.captcha.clear()
+        self.run_sync([self.accounts[0]])
+        self.assertFalse(self.engine.resume_human(self.accounts[0], 'Example123', timeout=.05))
+        row = self.ledger.get(self.accounts[0].email)
+        self.assertEqual(row['status'], 'human')
+        self.assertIsNone(row['submitted_at'])
         self.assertEqual(self.runtime.submissions, 0)
-        self.engine.control.stop.set()
-        self.thread.join(3)
-        self.assertFalse(self.thread.is_alive())
-        self.assertEqual(self.runtime.submissions, 0)
-        self.assertEqual(self.ledger.get(self.accounts[1].email)['status'], 'queued')
 
     def test_open_activation_is_not_success(self):
         self.runtime.activation_confirmed = False

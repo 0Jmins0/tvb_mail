@@ -134,7 +134,7 @@ class CoreTests(unittest.TestCase):
             self.assertNotIn(b'MAIL_SECRET', path.read_bytes())
             self.assertNotIn(b'TOKEN_SECRET', path.read_bytes())
 
-    def test_interrupted_pre_submit_task_requeues(self):
+    def test_pending_human_task_survives_restart(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'tasks.db'
             ledger = Ledger(path)
@@ -143,7 +143,7 @@ class CoreTests(unittest.TestCase):
             ledger.set(accounts[0].email, 'human')
             ledger.close()
             ledger = Ledger(path)
-            self.assertEqual(ledger.get(accounts[0].email)['status'], 'queued')
+            self.assertEqual(ledger.get(accounts[0].email)['status'], 'human')
             ledger.close()
 
     def test_csv_formula_defense(self):

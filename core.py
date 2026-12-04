@@ -16,7 +16,7 @@ TZ = timezone(timedelta(hours=8))
 MAX_ACCOUNTS = 5000
 LABELS = {
     'queued': '等待处理', 'checking': '检查邮箱', 'filling': '填写注册',
-    'human': '等待人机验证', 'submitting': '正在提交', 'awaiting_email': '等待激活邮件',
+    'human': '待人机验证', 'submitting': '正在提交', 'awaiting_email': '等待激活邮件',
     'activating': '打开激活链接', 'login_check': '验证登录', 'success': '已激活',
     'review': '需要核对', 'failed': '未提交／失败', 'stopped': '已停止',
     'existing': '已有注册记录',
@@ -181,7 +181,7 @@ class Ledger:
         with self.lock, self.db:
             self.db.execute("UPDATE tasks SET status='review', note='上次操作中断；先核对网站，未自动重试。' WHERE status IN ('submitting','activating','login_check')")
             self.db.execute("UPDATE tasks SET status='review', note='上次继续激活时中断；保留原提交时间，未重新注册。' WHERE status IN ('checking','filling','human') AND submitted_at IS NOT NULL")
-            self.db.execute("UPDATE tasks SET status='queued', note='可重新检查邮箱。' WHERE status IN ('checking','filling','human') AND submitted_at IS NULL")
+            self.db.execute("UPDATE tasks SET status='queued', note='可重新检查邮箱。' WHERE status IN ('checking','filling') AND submitted_at IS NULL")
             # Backfill lifecycle columns for v2 databases created before lifecycle tracking.
             self.db.execute("UPDATE tasks SET registration_status='submitted' WHERE submitted_at IS NOT NULL AND registration_status='not_started'")
             self.db.execute("UPDATE tasks SET registration_status='existing' WHERE status='existing' AND registration_status='not_started'")

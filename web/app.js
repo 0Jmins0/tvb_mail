@@ -53,6 +53,7 @@ function filteredRows() {
     if (filter === 'activation:verified') matches = ['activated','verified'].includes(r.activation_status);
     if (filter === 'login:success') matches = r.login_status === 'success';
     if (filter === 'followup:todo') matches = r.followup_status === 'todo';
+    if (filter === 'human') matches = r.status === 'human';
     if (filter === 'attention') matches = ['human','review','failed','existing','awaiting_email'].includes(r.status);
     if (filter === 'unloaded') matches = !r.credential_loaded;
     return r.email.toLowerCase().includes(search) && matches;
@@ -82,7 +83,24 @@ function renderTable() {
       finally { openMail.disabled = state.demo || state.running || state.importing || state.mail_opening || !r.credential_loaded; }
     });
     emailLine.append(node('div','email',r.email), openMail);
-    emailCell.append(emailLine, node('div','note',r.note || (r.credential_loaded ? '等待进入队列' : '请导入四字段邮箱凭据，才能检查收信')));
+    if (r.status === 'human' && !r.submitted_at) {
+      const activeHuman = state.running && state.operation === 'human' && state.current === r.email;
+      const humanLink = node('button', 'manual-link', activeHuman ? '验证进行中' : r.manual_queued ? '已排队' : '完成人机验证 ↗');
+      humanLink.type = 'button';
+      humanLink.disabled = r.manual_queued || activeHuman || state.importing || state.mail_opening;
+      humanLink.addEventListener('click', async () => {
+        humanLink.disabled = true;
+        try {
+          const result = await api('/api/resume-human', {email:r.email});
+          toast(result.queued ? '已加入串行队列，当前任务结束后打开注册页。' : '正在打开此账号的注册页，请完成人机验证。');
+          await poll();
+        } catch (error) { toast(error.message); humanLink.disabled = false; }
+      });
+      emailLine.append(humanLink);
+    }
+    emailCell.append(emailLine);
+    if (r.status === 'human') emailCell.append(node('span', 'human-status', '待人机验证'));
+    emailCell.append(node('div','note',r.note || (r.credential_loaded ? '等待进入队列' : '请导入四字段邮箱凭据，才能检查收信')));
     const mailCell = node('td'); mailCell.append(node('span',`badge phase-${r.mail_status}`,r.mail_label));
     const registrationCell = node('td'); registrationCell.append(node('span',`badge ${stageTone(r.registration_label)}`,r.registration_label));
     const activationCell = node('td'); activationCell.append(node('span',`badge ${stageTone(r.activation_label)}`,r.activation_label));

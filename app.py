@@ -30,6 +30,9 @@ class Service:
         self.credentials = {a.email.lower(): a for a in ledger.load_accounts()}
         self.events = []
         self.worker, self.engine = None, None
+        self.worker_active = False
+        self.pending_human = []
+        self.base_operation = None
         self.dashboard_url = None
         self.cdp_endpoint = None
         self.operation = None
@@ -37,7 +40,55 @@ class Service:
         self.mail_opening = False
 
     def running(self):
-        return bool(self.worker and self.worker.is_alive())
+        return self.worker_active
+
+    def launch_worker(self, engine, operation, work):
+        """Call with self.lock held; one worker owns all browser automation."""
+        self.engine, self.operation, self.base_operation = engine, operation, operation
+        self.worker_active = True
+        self.worker = threading.Thread(target=self.work_loop, args=(work,), daemon=True)
+        self.worker.start()
+
+    def drain_human(self):
+        while True:
+            with self.lock:
+                if self.engine.control.stop.is_set():
+                    if self.pending_human:
+                        self.pending_human.clear()
+                        self.event('', 'stopped', '已取消排队的人机验证任务；账号仍为待人机验证。')
+                    return
+                if not self.pending_human:
+                    self.operation = self.base_operation
+                    return
+                key = self.pending_human.pop(0)
+                account = self.credentials.get(key)
+                row = self.ledger.get(key)
+                self.operation = 'human'
+            if account and row and row['status'] == 'human' and not row['submitted_at']:
+                try:
+                    self.engine.control.skip.clear()
+                    self.engine.resume_human(account, TVB_PASSWORD)
+                except Exception:
+                    self.event(account.email, 'error', '人机验证任务中断；进度已保留。')
+
+    def work_loop(self, work):
+        try:
+            work()
+            while True:
+                self.drain_human()
+                with self.lock:
+                    if not self.pending_human or self.engine.control.stop.is_set():
+                        self.worker_active = False
+                        self.operation = None
+                        return
+        except Exception:
+            with self.lock:
+                self.pending_human.clear()
+            self.event('', 'error', '队列意外中断；排队的人机验证未执行，请重新点击账号入口。')
+        finally:
+            with self.lock:
+                self.worker_active = False
+                self.operation = None
 
     def event(self, email, status, message):
         with self.lock:
@@ -49,6 +100,7 @@ class Service:
             rows = self.ledger.rows()
             for row in rows:
                 row['credential_loaded'] = row['email'].lower() in self.credentials
+                row['manual_queued'] = row['email'].lower() in self.pending_human
                 row['label'] = LABELS[row['status']]
                 row['mail_label'] = MAIL_LABELS[row['mail_status']]
                 row['registration_label'] = REG_LABELS[row['registration_status']]
@@ -132,12 +184,13 @@ class Service:
                 if missing_credentials:
                     raise ValueError('账号只有进度记录，尚未加载邮箱凭据。请导入完整的“邮箱----邮箱密码----Client ID----刷新令牌”后再开始。')
                 raise ValueError('当前账号状态不适合此操作；已提交的账号不会再次注册，可尝试“继续待激活账号”。')
-            runtime_factory = DemoRuntime if self.demo else lambda: BrowserRuntime(self.dashboard_url, self.cdp_endpoint)
-            self.engine = Engine(self.ledger, self.event, runtime_factory)
-            self.operation = 'activation' if mode == 'activation' else 'register'
-            self.worker = threading.Thread(target=self.engine.run, args=(accounts, password),
-                kwargs={'mode': mode, 'timeout': timeout, 'interval': .3 if self.demo else interval}, daemon=True)
-            self.worker.start()
+            runtime_factory = DemoRuntime if self.demo else lambda: BrowserRuntime(
+                self.dashboard_url, self.cdp_endpoint, require_attached=bool(self.cdp_endpoint))
+            engine = Engine(self.ledger, self.event, runtime_factory)
+            operation = 'activation' if mode == 'activation' else 'register'
+            self.launch_worker(engine, operation, lambda: engine.run(
+                accounts, password, mode=mode, timeout=timeout,
+                interval=.3 if self.demo else interval, between_accounts=self.drain_human))
             self.event('', 'started', f'已开始 {len(accounts)} 个任务。' + ('当前为模拟演示。' if self.demo else ''))
             return {'count': len(accounts)}
 
@@ -158,15 +211,41 @@ class Service:
                 raise ValueError('部分选中账号尚未保存邮箱凭据，请先导入四字段资料。')
             if not accounts:
                 raise ValueError('选中账号尚未保存邮箱凭据，请先导入四字段资料。')
-            runtime_factory = DemoRuntime if self.demo else lambda: BrowserRuntime(self.dashboard_url, self.cdp_endpoint)
-            self.engine = Engine(self.ledger, self.event, runtime_factory)
-            self.operation = 'check'
-            self.worker = threading.Thread(target=self.engine.check, args=(accounts, stage, TVB_PASSWORD),
-                                           kwargs={'interval': .1 if self.demo else 1}, daemon=True)
-            self.worker.start()
+            runtime_factory = DemoRuntime if self.demo else lambda: BrowserRuntime(
+                self.dashboard_url, self.cdp_endpoint, require_attached=bool(self.cdp_endpoint))
+            engine = Engine(self.ledger, self.event, runtime_factory)
+            self.launch_worker(engine, 'check', lambda: engine.check(
+                accounts, stage, TVB_PASSWORD, interval=.1 if self.demo else 1,
+                between_accounts=self.drain_human))
             stage_name = {'mail':'邮箱状态', 'registration':'注册', 'activation':'激活', 'login':'登录'}[stage]
             self.event('', 'started', f'开始检查 {len(accounts)} 个账号的{stage_name}阶段。')
             return {'count': len(accounts)}
+
+    def resume_human(self, email):
+        with self.lock:
+            if self.importing or self.mail_opening:
+                raise ValueError('请等待当前邮箱操作结束。')
+            if not isinstance(email, str):
+                raise ValueError('请选择待人机验证的账号。')
+            key = email.lower()
+            account = self.credentials.get(key)
+            row = self.ledger.get(key)
+            if not account or not row or row['status'] != 'human' or row['submitted_at']:
+                raise ValueError('该账号当前不处于待人机验证状态，或已有提交记录。')
+            if not self.demo and not self.cdp_endpoint:
+                raise ValueError('请通过 start.command 重新打开同窗口控制面板。')
+            if key in self.pending_human or (self.running() and self.operation == 'human'
+                                             and self.engine.current == account.email):
+                return {'queued': True}
+            queued = self.running()
+            self.pending_human.append(key)
+            self.event(account.email, 'human_queued', '已加入串行人机验证队列；轮到此账号时打开注册页。')
+            if not queued:
+                runtime_factory = DemoRuntime if self.demo else lambda: BrowserRuntime(
+                    self.dashboard_url, self.cdp_endpoint, require_attached=True)
+                engine = Engine(self.ledger, self.event, runtime_factory)
+                self.launch_worker(engine, 'human', lambda: None)
+            return {'queued': queued}
 
     def open_mail(self, email):
         with self.lock:
@@ -343,6 +422,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = service.import_link(payload.get('url'))
             elif path == '/api/open-mail':
                 result = service.open_mail(payload.get('email'))
+            elif path == '/api/resume-human':
+                result = service.resume_human(payload.get('email'))
             elif path == '/api/start':
                 result = service.start(payload)
             elif path == '/api/check':

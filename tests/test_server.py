@@ -166,6 +166,15 @@ class ServerTests(unittest.TestCase):
                 break
             time.sleep(.03)
         self.assertEqual(self.ledger.get('test@example.com')['status'], 'human')
+        self.service.worker.join(4)
+        self.assertEqual(self.ledger.get('test@example.com')['status'], 'human')
+        status, body, _ = self.request('/api/resume-human', {'email':'test@example.com'})
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(body)['queued'])
+        deadline = time.monotonic()+4
+        while time.monotonic()<deadline and self.service.engine.current != 'test@example.com':
+            time.sleep(.03)
+        self.assertEqual(self.service.engine.current, 'test@example.com')
         self.request('/api/action', {'action':'demo_continue'})
         self.service.worker.join(4)
         self.assertEqual(self.ledger.get('test@example.com')['status'], 'success')
@@ -176,6 +185,31 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(self.ledger.get('test@example.com')['followup_status'], 'done')
         self.assertEqual(self.request('/api/start', {'authorized':True})[0], 400)
+
+    def test_human_link_queues_behind_active_account(self):
+        second = ROW.replace('test@example.com', 'second@example.com')
+        self.request('/api/import', {'text':ROW + '\n' + second})
+        self.assertEqual(self.request('/api/start', {'authorized':True})[0], 200)
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            if self.ledger.get('test@example.com')['status'] == 'human' and self.service.running():
+                break
+            time.sleep(.02)
+        self.assertTrue(self.service.running())
+        status, body, _ = self.request('/api/resume-human', {'email':'test@example.com'})
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)['queued'])
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if self.service.operation == 'human' and self.service.engine.current == 'test@example.com':
+                break
+            time.sleep(.02)
+        self.assertEqual(self.service.operation, 'human')
+        self.assertEqual(self.request('/api/action', {'action':'demo_continue'})[0], 200)
+        self.service.worker.join(5)
+        self.assertFalse(self.service.running())
+        self.assertEqual(self.ledger.get('test@example.com')['status'], 'success')
+        self.assertEqual(self.ledger.get('second@example.com')['status'], 'human')
 
 
 if __name__ == '__main__':
