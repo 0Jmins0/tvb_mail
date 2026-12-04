@@ -62,6 +62,7 @@ function filteredRows() {
 
 function renderTable() {
   const rows = filteredRows(), pages = Math.max(1, Math.ceil(rows.length / 100));
+  const numbers = new Map(state.rows.map((row, index) => [row.email, index + 1]));
   page = Math.min(page, pages);
   const visible = rows.slice((page - 1) * 100, page * 100);
   const fragment = document.createDocumentFragment();
@@ -71,6 +72,7 @@ function renderTable() {
     check.setAttribute('aria-label', `选择 ${r.email}`);
     check.addEventListener('change', () => { check.checked ? selected.add(r.email) : selected.delete(r.email); selectionSummary(); });
     checkCell.append(check);
+    const numberCell = node('td', 'number-cell', String(numbers.get(r.email)));
     const emailCell = node('td'), emailLine = node('div','email-line');
     const openMail = node('button','open-mail','查看邮件');
     openMail.type = 'button'; openMail.dataset.loaded = String(r.credential_loaded);
@@ -83,23 +85,13 @@ function renderTable() {
       finally { openMail.disabled = state.demo || state.running || state.importing || state.mail_opening || !r.credential_loaded; }
     });
     emailLine.append(node('div','email',r.email), openMail);
-    if (r.status === 'human' && !r.submitted_at) {
-      const activeHuman = state.running && state.operation === 'human' && state.current === r.email;
-      const humanLink = node('button', 'manual-link', activeHuman ? '验证进行中' : r.manual_queued ? '已排队' : '完成人机验证 ↗');
-      humanLink.type = 'button';
-      humanLink.disabled = r.manual_queued || activeHuman || state.importing || state.mail_opening;
-      humanLink.addEventListener('click', async () => {
-        humanLink.disabled = true;
-        try {
-          const result = await api('/api/resume-human', {email:r.email});
-          toast(result.queued ? '已加入串行队列，当前任务结束后打开注册页。' : '正在打开此账号的注册页，请完成人机验证。');
-          await poll();
-        } catch (error) { toast(error.message); humanLink.disabled = false; }
-      });
-      emailLine.append(humanLink);
-    }
     emailCell.append(emailLine);
-    if (r.status === 'human') emailCell.append(node('span', 'human-status', '待人机验证'));
+    if (r.status === 'human') {
+      emailCell.append(node('span', 'human-status', '待人机验证'));
+      const humanLink = node('a', 'manual-link', '进入验证');
+      humanLink.href = `/human?email=${encodeURIComponent(r.email)}`;
+      emailCell.append(humanLink);
+    }
     emailCell.append(node('div','note',r.note || (r.credential_loaded ? '等待进入队列' : '请导入四字段邮箱凭据，才能检查收信')));
     const mailCell = node('td'); mailCell.append(node('span',`badge phase-${r.mail_status}`,r.mail_label));
     const registrationCell = node('td'); registrationCell.append(node('span',`badge ${stageTone(r.registration_label)}`,r.registration_label));
@@ -124,7 +116,7 @@ function renderTable() {
     completed.append(completedCheck, document.createTextNode('人工完成'));
     followupActions.append(taskLink, completed); followupCell.append(followupActions);
     const loadedCell = node('td'); loadedCell.append(node('span',r.credential_loaded?'loaded':'unloaded',r.credential_loaded?'已保存':'待导入'));
-    tr.append(checkCell, emailCell, mailCell, registrationCell, activationCell, loginCell, followupCell, loadedCell); fragment.append(tr);
+    tr.append(checkCell, numberCell, emailCell, mailCell, registrationCell, activationCell, loginCell, followupCell, loadedCell); fragment.append(tr);
   }
   $('tasks').replaceChildren(fragment);
   $('empty').hidden = rows.length > 0;
@@ -148,7 +140,7 @@ function render() {
   $('count-mail').textContent = state.rows.filter(r=>r.mail_status==='usable').length;
   $('count-registered').textContent = state.rows.filter(r=>['confirmed','existing'].includes(r.registration_status)).length;
   $('count-success').textContent = state.rows.filter(r=>['activated','verified'].includes(r.activation_status)).length;
-  $('run-status').textContent = state.mail_opening ? '正在打开对应邮箱的收件箱' : state.importing ? '正在读取提货链接并保存邮箱' : state.running ? (state.paused ? '已暂停 · 点击继续恢复' : `${state.current_activity || '队列准备中'}${state.current ? ' · ' + state.current : ''}`) : '就绪 · 可开始或继续队列';
+  $('run-status').textContent = state.mail_opening ? '正在打开对应邮箱的收件箱' : state.importing ? '正在读取提货链接并保存邮箱' : state.running ? (state.paused ? '已暂停 · 点击继续恢复' : `${state.current_activity || '队列准备中'}${state.current ? ' · ' + state.current : ''}`) : `就绪 · 后台待执行 ${state.background_jobs?.queued || 0} 项 · 需核对 ${state.background_jobs?.review || 0} 项`;
   for (const id of ['start','activate','import','import-link','delivery-link','file','accounts','timeout','interval','authorized','clear']) $(id).disabled = state.running || state.importing || state.mail_opening;
   for (const button of document.querySelectorAll('.column-check')) button.disabled = state.running || state.importing || state.mail_opening;
   for (const button of document.querySelectorAll('.open-mail')) button.disabled = state.demo || state.running || state.importing || state.mail_opening || button.dataset.loaded !== 'true';
@@ -266,6 +258,14 @@ $('copy-password').addEventListener('click', async () => {
 });
 $('clear').addEventListener('click', () => {
   if (confirm('永久删除本机保存的邮箱密码、Client ID 和刷新令牌？任务进度会保留，之后需要重新导入凭据。')) action('clear_credentials');
+});
+$('save-operator').addEventListener('click', async () => {
+  const name=$('operator-name-admin').value.trim(), password=$('operator-password-admin').value;
+  try {
+    await api('/api/operators',{name,password});
+    $('operator-password-admin').value='';
+    $('operator-result').textContent=`已保存操作员 ${name}。请将登录资料单独告知本人。`;
+  } catch(error) { toast(error.message); }
 });
 $('search').addEventListener('input', () => {page=1;renderTable();});
 $('filter').addEventListener('change', () => {page=1;renderTable();});

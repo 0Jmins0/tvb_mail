@@ -1,35 +1,38 @@
-# 网页部署准备：本机任务服务 + Vercel 页面
+# Mac + Vercel 手动注册工作台
 
-本项目目前由 macOS 上的 Python 进程持有 SQLite 数据库和 Playwright 浏览器。网页可以部署到 Vercel，但注册队列、收信和人工验证码会话仍需由持续运行的本机服务处理。Mac 关机、休眠或断网时，公开页面可以继续显示，实时操作应明确显示为不可用。
+Mac 持有 SQLite 邮箱凭据、自动检查队列与激活任务。Vercel 只提供操作员手动注册页面，Cloudflare Tunnel 将该页面的少量 API 请求转发到 Mac。Mac 休眠、关机或断网时，网页无法领取或完成任务。
 
-参考项目 `Chilam_Is_Here` 的做法是用 Vercel 托管网页，并把长期数据放在独立存储服务。本项目的邮箱凭据和任务状态目前只在本机 SQLite 中；第一阶段不迁移这份数据库，也不把它打包到 Vercel。
-
-## 接入边界
-
-| 部分 | 位置 | 对外规则 |
+| 入口 | 地址 | 用途 |
 | --- | --- | --- |
-| 公开网页 | Vercel | 可展示说明、演示数据和经过脱敏的运行摘要；不得返回邮箱凭据、令牌或本机控制凭证。 |
-| 注册与收信服务 | Mac | 继续处理队列、SQLite 和 Playwright；通过出站隧道提供受限 HTTPS 入口。 |
-| 操作员页面 | Mac 服务，网页访问 | 必须先登录；每个验证码会话只能由领取它的操作员操作。 |
-| 本机控制面板 | `127.0.0.1` | 保留本机访问；不能把带会话令牌的 URL 发给访客。 |
+| 远程手动工作台 | https://tvbmail.vercel.app/manual | 多名操作员各自登录，一次领取一个账号；复制注册邮箱和统一 TVB 密码，在自己设备的浏览器完成注册。 |
+| 本机管理面板 | `scripts/open_admin.sh` | 导入邮箱、管理批次、创建操作员、查看状态。仅监听 `127.0.0.1:64198`。 |
+| 本机浏览器验证 | 本机管理面板的 `/human` | 保留服务器浏览器自动填表流程；从 Mac 终端运行 `start.command` 时默认显示浏览器窗口。 |
+| 公网 API | `api.haster.sbs` → `127.0.0.1:8766` | 仅提供操作员登录、退出及手动任务接口；管理和远程浏览器控制接口返回 404。 |
 
-Vercel 支持把网页请求转发到外部源站，但转发本身不提供用户隔离或授权。不能把当前 `/api/state`、`/api/import`、`/api/start`、`/api/action` 等本机接口直接配置成公开 rewrite。Cloudflare Tunnel 可以让 Mac 通过出站连接提供 HTTPS 入口；入口仍需访问控制。[Vercel rewrites](https://vercel.com/docs/routing/rewrites) · [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/routing-to-tunnel/)
+## 操作员流程
 
-## 上线前要完成
+1. 管理员在本机控制面板创建每位操作员的用户名及任意非空登录密码。
+2. 操作员打开 `https://tvbmail.vercel.app/manual` 并登录。系统自动分配一个待处理邮箱，同一邮箱不会同时分给两人；任务保留 30 分钟，刷新或重新登录可找回。
+3. 复制注册邮箱及统一 TVB 密码。密码须填入 TVB 表单的密码和确认密码两处；页面不提供邮箱密码、Client ID 或刷新令牌。
+4. 点击“打开 TVB 注册页”，在自己设备的浏览器完成条款勾选、人机验证与 TVB 提交。看到 TVB 提示“验证电邮已发送到”当前邮箱后，再点击“已完成注册申请，领取下一个”。该按钮原子记录人工确认、阻止重复提交，并把激活检查加入 Mac 后台队列。
+5. 暂时无法处理时点“暂不处理，放回队列”；该操作不会记录注册完成。超时的任务也会回到待处理队列。
 
-1. 确定访客权限：公开展示、登录后各自管理，或多人协作同一队列。当前数据库和队列是共享的，不能把“各自管理”当成已有功能。
-2. 为所有远程操作建立服务端身份验证、会话失效、请求来源检查和操作审计；公开页面只能调用独立的脱敏接口。
-3. 为人工验证码提供可接管的浏览器画面与输入通道，并限制会话所有者、超时和重复提交。远程访问时不能依赖 Mac 本机窗口。
-4. 建立 Mac 到公网的 HTTPS 隧道，并只允许必要路由通过。隧道地址和访问凭证只放在部署环境中，不提交到仓库。
-5. 在 Vercel 建立独立网页项目并配置后端入口；先用预览环境测试断线、Mac 休眠、多人同时访问、未授权请求和验证码超时，再决定是否发布。
-6. 备份本机 `data/tasks.sqlite3`，并确认重启后队列与人工会话的恢复行为。数据库、导入文件和浏览器缓存继续由 `.gitignore` 排除。
+操作员点击完成是人工确认 TVB 已接受注册申请，服务不会代替他们重新提交。后台激活检查发现邮件后才打开对应激活链接。手动领取记录在 Mac 服务重启后保留；本机浏览器会话在重启后返回待验证队列。
 
-## 验收条件
+## 当前部署
 
-- 未登录访客无法获取邮箱、邮箱凭据、任务详情或本机会话令牌。当前统一 TVB 密码已写在公开源码中，不能把它当作访问控制凭据。
-- 操作员只能控制自己领取的人工验证会话；结束、超时或断线后不能重复提交同一注册。
-- Mac 离线时页面给出明确状态，不接受会丢失的任务。
-- Vercel 构建产物不包含 `data/`、原始账号 TXT、浏览器缓存或本机环境文件。
-- 本机控制面板仍可独立使用，远程服务关闭时不影响本地任务。
+Vercel 项目为 `hi-hi-s-projects1/tvb_mail`，正式地址为 `https://tvbmail.vercel.app/manual`。旧 `/human` 与 `/human/session/...` 公网链接重定向到该页面。`scripts/prepare_vercel.py` 生成只含 `manual.html`、`manual.js`、`manual.css` 和 `human.css` 的部署目录；项目根目录、`data/` 和浏览器缓存不会上传。
 
-当前文件是部署准备清单，不表示公网入口已启用。
+Cloudflare Tunnel `HiHi's mac` 的 Published application route 使用 `api.haster.sbs` → `http://127.0.0.1:8766`，HTTP Host Header 为 `tvbmail.vercel.app`。`scripts/run_tunnel.sh` 绑定 Mac 网卡 `en0` 并连接两个 Cloudflare Edge 地址，以避开当前 Clash 全局代理的假 IP。换用其他网卡时设置 `TVB_TUNNEL_INTERFACE` 并重启脚本。Tunnel 令牌保存在被 Git 忽略且权限受限的 `.tools/cloudflared.token`。
+
+当前本机服务以 `app.py --no-open --port 64198 --human-port 8766 --human-origin https://tvbmail.vercel.app` 运行。管理面板的临时地址保存在权限为 `600` 的 `data/current-dashboard.url`，可运行 `scripts/open_admin.sh` 打开。若要在 Mac 上弹出可直接操作的本地浏览器，先正常结束当前服务，再从 Mac 终端双击 `server.command`；该脚本以 `TVB_HUMAN_HEADLESS=0` 启动同一套本地和公网接口。不要同时启动两个使用同一 `data/` 目录的服务进程。
+
+## 验证与限制
+
+- 46 项本地测试通过，包括手动领取的并发隔离、操作员归属、重复完成保护、重启恢复和公网接口限制。
+- 独立演示数据库中，浏览器已验证登录、自动领取、手机布局与“完成并领取下一个”；演示没有提交真实 TVB 账号。
+- 正式 Vercel 页面返回 200；未登录的手动接口返回 401，远程浏览器和管理接口返回 404。临时操作员的公网登录、读取当前任务和退出已通过，测试账号已清理。
+- `api.haster.sbs` 新建后，Vercel 部分节点曾偶发 DNS 解析 502。网页只针对 Vercel 明确报告的 DNS 错误短暂重试。
+- 真实 TVB 页面上的手动提交与随后的激活邮件仍需用一个实际任务联调。点击“已完成”前必须以 TVB 的成功提示为准。
+
+数据库迁移前已在 `data/backups/` 建立权限为 `600` 的本机备份。相关服务文档：[Vercel rewrites](https://vercel.com/docs/routing/rewrites) · [Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/get-started/)。

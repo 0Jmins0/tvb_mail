@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
-from app import Server, Service
+from app import HumanAPIHandler, Server, Service, local_origin
 from automation import TaskIssue
 from core import Ledger, parse_accounts
 
@@ -30,6 +30,9 @@ class ServerTests(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(2)
+        self.service.close()
+        if self.server.service is not self.service:
+            self.server.service.close()
         self.ledger.close()
         self.temp.cleanup()
 
@@ -53,6 +56,75 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request('/api/state', headers={'Origin':'https://evil.test'})[0], 403)
         self.assertEqual(self.request('/api/state', headers={'Host':'evil.test'})[0], 403)
         self.assertEqual(self.request('/api/state')[0], 200)
+
+    def test_public_listener_exposes_only_manual_operator_api(self):
+        origin = 'https://tvb-mail.example.test'
+        public = Server(('127.0.0.1', 0), self.service, origin, HumanAPIHandler)
+        thread = threading.Thread(target=public.serve_forever, daemon=True)
+        thread.start()
+
+        def request(path, payload=None, cookie=None, host='tvb-mail.example.test'):
+            connection = http.client.HTTPConnection('127.0.0.1', public.server_port, timeout=3)
+            headers = {'Host':host, 'Origin':origin}
+            if cookie:
+                headers['Cookie'] = cookie
+            body = None if payload is None else json.dumps(payload)
+            if body is not None:
+                headers['Content-Type'] = 'application/json'
+            connection.request('POST' if body is not None else 'GET', path, body, headers)
+            response = connection.getresponse()
+            result = response.status, response.read().decode(), dict(response.getheaders())
+            connection.close()
+            return result
+
+        try:
+            self.ledger.add_operator('helper', 'long-test-password')
+            self.assertEqual(request('/')[0], 404)
+            self.assertEqual(request('/api/state')[0], 404)
+            self.assertEqual(request('/api/import', {'text':ROW})[0], 404)
+            self.assertEqual(request('/api/human/demo-complete', {})[0], 404)
+            self.assertEqual(request('/api/human/list')[0], 404)
+            self.assertEqual(request('/api/human/input', {})[0], 404)
+            self.assertEqual(request('/api/human/manual/current')[0], 401)
+            self.assertEqual(request('/api/human/manual/current', host='evil.test')[0], 403)
+            status, _, headers = request('/api/human/login',
+                                         {'name':'helper', 'password':'long-test-password'})
+            self.assertEqual(status, 200)
+            self.assertIn('Secure', headers['Set-Cookie'])
+            cookie = headers['Set-Cookie'].split(';', 1)[0]
+            self.assertEqual(request('/api/human/manual/current', cookie=cookie)[0], 200)
+            self.assertEqual(request('/api/human/list', cookie=cookie)[0], 404)
+            self.assertEqual(self.request('/api/import', {'text':ROW})[0], 200)
+            self.ledger.set('test@example.com', 'human', '待人机验证')
+            status, body, _ = request('/api/human/manual/claim', {}, cookie=cookie)
+            self.assertEqual(status, 200)
+            self.assertNotIn('PRIVATE_MAIL_PASSWORD', body)
+            self.assertNotIn('PRIVATE_TOKEN', body)
+            claim = json.loads(body)['claim']
+            self.assertEqual(claim['password'], 'Chilam0827')
+            self.assertEqual(request('/api/human/claim', {}, cookie=cookie)[0], 404)
+            status, body, _ = request('/api/human/manual/next',
+                                      {'claim_id':claim['claim_id']}, cookie=cookie)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['completed_email'], 'test@example.com')
+        finally:
+            public.shutdown()
+            public.server_close()
+            thread.join(2)
+
+    def test_local_origin_for_ssh_tunnel(self):
+        origin = local_origin('http://tvb-mail.localhost:18765/')
+        self.assertEqual(origin, 'http://tvb-mail.localhost:18765')
+        for invalid in ('https://tvb-mail.localhost:18765', 'http://example.com:18765',
+                        'http://tvb-mail.localhost', 'http://tvb-mail.localhost:18765/other',
+                        'http://user@tvb-mail.localhost:18765'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                local_origin(invalid)
+        self.server.origin = origin
+        good = {'Host':'tvb-mail.localhost:18765', 'Origin':origin}
+        self.assertEqual(self.request('/api/state', headers=good)[0], 200)
+        self.assertEqual(self.request('/api/state')[0], 403)
+        self.assertEqual(self.request('/api/state', headers={**good, 'Origin':'http://evil.test'})[0], 403)
 
     def test_import_snapshot_and_export_do_not_leak_credentials(self):
         self.assertEqual(self.request('/api/import', {'text':ROW})[0], 200)
@@ -92,7 +164,9 @@ class ServerTests(unittest.TestCase):
         ):
             status, _, _ = self.request('/api/check', {'stage':stage,'emails':['test@example.com']})
             self.assertEqual(status, 200)
-            self.service.worker.join(3)
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline and self.ledger.get('test@example.com')[column] != expected:
+                time.sleep(.03)
             self.assertEqual(self.ledger.get('test@example.com')[column], expected)
         row = self.ledger.get('test@example.com')
         self.assertIsNone(row['submitted_at'])
@@ -113,6 +187,9 @@ class ServerTests(unittest.TestCase):
             _, body, _ = self.request(path)
             self.assertNotIn(url, body)
             self.assertNotIn('PRIVATE_TOKEN', body)
+        with patch('app.fetch_delivery_text', side_effect=ValueError('读取提货链接超时')):
+            self.assertEqual(self.request('/api/import-link', {'url':url})[0], 400)
+            self.assertFalse(self.service.importing)
 
     def test_open_saved_mailbox_uses_selected_account(self):
         self.request('/api/import', {'text':ROW})
@@ -185,6 +262,53 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(self.ledger.get('test@example.com')['followup_status'], 'done')
         self.assertEqual(self.request('/api/start', {'authorized':True})[0], 400)
+
+    def test_two_operators_receive_distinct_human_links(self):
+        second = ROW.replace('test@example.com','second@example.com')
+        self.request('/api/import', {'text':ROW + '\n' + second})
+        for email in ('test@example.com','second@example.com'):
+            self.ledger.set(email, 'human', '待人机验证')
+        self.assertEqual(self.request('/api/operators', {'name':'alice','password':'long-test-password-one'})[0], 200)
+        self.assertEqual(self.request('/api/operators', {'name':'bob','password':'long-test-password-two'})[0], 200)
+        cookies = {}
+        for name, password in (('alice','long-test-password-one'),('bob','long-test-password-two')):
+            status, _, headers = self.request('/api/human/login', {'name':name,'password':password}, token=False)
+            self.assertEqual(status, 200)
+            cookies[name] = headers['Set-Cookie'].split(';',1)[0]
+        self.assertEqual(self.request('/api/human/list', token=False)[0], 401)
+        status, body, _ = self.request('/api/human/list', token=False,
+                                       headers={'Cookie':cookies['alice']})
+        self.assertEqual(status, 200)
+        self.assertEqual({item['email'] for item in json.loads(body)['items']},
+                         {'test@example.com', 'second@example.com'})
+        claims = {}
+        for name, email in (('alice','second@example.com'),('bob','test@example.com')):
+            headers = {'Cookie':cookies[name]}
+            status, body, _ = self.request('/api/human/claim', {'email':email}, token=False, headers=headers)
+            self.assertEqual(status, 200)
+            claims[name] = json.loads(body)['claim']
+            self.assertEqual(claims[name]['email'], email)
+            self.assertEqual(self.request('/api/human/claim', {'email':email}, token=False, headers=headers)[0], 200)
+        self.assertNotEqual(claims['alice']['email'], claims['bob']['email'])
+        self.assertEqual(self.request('/api/human/input',
+            {'claim_id':claims['alice']['claim_id'],'command':{'type':'click','x':1,'y':1}},
+            token=False, headers={'Cookie':cookies['bob']})[0], 400)
+        deadline = time.monotonic()+2
+        while time.monotonic()<deadline and self.service.human_sessions.get(claims['alice']['claim_id']).state!='ready':
+            time.sleep(.01)
+        for kind in ('down', 'move', 'up'):
+            self.assertEqual(self.request('/api/human/input',
+                {'claim_id':claims['alice']['claim_id'],'command':{'type':kind,'x':10,'y':10}},
+                token=False, headers={'Cookie':cookies['alice']})[0], 200)
+        status, _, _ = self.request('/api/human/demo-complete',
+            {'claim_id':claims['alice']['claim_id']}, token=False, headers={'Cookie':cookies['alice']})
+        self.assertEqual(status, 200)
+        deadline = time.monotonic()+4
+        while time.monotonic()<deadline and self.ledger.get(claims['alice']['email'])['status']!='success':
+            time.sleep(.03)
+        self.assertEqual(self.ledger.get(claims['alice']['email'])['status'], 'success')
+        self.assertEqual(self.ledger.get(claims['bob']['email'])['status'], 'authenticating')
+        self.assertEqual(self.request('/api/state', token=False, headers={'Cookie':cookies['alice']})[0], 403)
 
     def test_human_link_queues_behind_active_account(self):
         second = ROW.replace('test@example.com', 'second@example.com')

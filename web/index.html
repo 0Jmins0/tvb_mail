@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>TVB 批量注册 · 本地工作台</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/lifecycle.css"><script src="/app.js" defer></script></head>
 <body>
-<header><div class="brand"><span class="mark">T</span><div><h1>TVB 批量注册</h1><p>本地工作台 <span class="sep">/</span> 注册、收信、激活</p></div></div><div class="header-right"><span class="local"><i></i><span id="connection">正在连接</span></span><button id="exit" class="quiet">退出工具</button></div></header>
+<header><div class="brand"><span class="mark">T</span><div><h1>TVB 批量注册</h1><p>注册、收信、激活</p></div></div><div class="header-right"><a href="/human">人工验证区</a><span class="local"><i></i><span id="connection">正在连接</span></span><button id="exit" class="quiet">退出工具</button></div></header>
 <main>
  <div id="demo-banner" class="demo" hidden>模拟演示模式 · 使用虚构数据，不会连接邮箱工具或创建真实账号。</div>
  <section class="intro"><div><p class="eyebrow">ACCOUNT WORKSPACE</p><h2>把注册流程交给队列。</h2><p>导入邮箱后顺序处理。遇到人机验证时先跳过该账号；点击账号旁的验证入口即可排队继续。</p></div><button id="export" class="secondary">↓ 导出结果</button></section>
@@ -25,11 +25,17 @@
     <button id="start" class="primary wide">开始批量注册 <span>→</span></button><button id="activate" class="secondary wide">继续待激活账号</button>
     <p class="help">未选择账号时，处理所有符合条件的任务。待人机验证的账号会保留专属入口；曾提交过的邮箱不会重复注册。</p>
    </section>
+   <section class="card"><div class="section-head"><h3>操作员账号</h3></div>
+    <p class="help">为每位人工验证人员设置独立用户名和密码。账号只可领取认证任务，不可查看邮箱凭据。</p>
+    <label for="operator-name-admin" class="field-label">用户名</label><input id="operator-name-admin" autocomplete="off" placeholder="例如 operator01">
+    <label for="operator-password-admin" class="field-label">密码（任意非空）</label><input id="operator-password-admin" type="password" autocomplete="new-password">
+    <button id="save-operator" class="secondary wide">创建或更新操作员</button><p id="operator-result" class="help" aria-live="polite"></p>
+   </section>
   </aside>
   <div class="right-column">
    <section class="card queue-card"><div class="section-head queue-head"><div><h3><span>03</span> 任务队列</h3><p id="run-status" class="help">等待开始</p></div><div class="button-row"><button id="pause" class="secondary" disabled>暂停</button><button id="stop" class="danger" disabled>停止</button></div></div>
     <div class="toolbar"><label class="search"><span>⌕</span><input id="search" type="search" placeholder="搜索邮箱" aria-label="搜索邮箱"></label><select id="filter" aria-label="筛选状态"><option value="all">全部状态</option><option value="queued">等待处理</option><option value="human">待人机验证</option><option value="mail:usable">邮箱可用</option><option value="mail:unusable">邮箱不可用/封禁</option><option value="registration:submitted">已注册</option><option value="activation:awaiting_email">未激活</option><option value="activation:verified">已激活</option><option value="login:success">登录正常</option><option value="followup:todo">后续待人工处理</option><option value="attention">需要关注</option><option value="unloaded">未加载凭据</option></select></div>
-    <div class="table-scroll"><table><thead><tr><th class="check-cell"><input id="select-page" type="checkbox" aria-label="选择本页账号"></th><th>邮箱 / 最新说明</th><th>邮箱状态 <button type="button" class="column-check" data-stage="mail">检查状态</button></th><th>注册 <button type="button" class="column-check" data-stage="registration">检查注册</button></th><th>激活 <button type="button" class="column-check" data-stage="activation">检查激活</button></th><th>登录 <button type="button" class="column-check" data-stage="login">检查登录</button></th><th>后续人工任务</th><th>凭据</th></tr></thead><tbody id="tasks"></tbody></table><div id="empty" class="empty"><span>▤</span><h4>队列准备好了</h4><p>导入邮箱资料，然后点击“开始批量注册”。</p></div></div>
+    <div class="table-scroll"><table><thead><tr><th class="check-cell"><input id="select-page" type="checkbox" aria-label="选择本页账号"></th><th class="number-cell">编号</th><th>邮箱 / 最新说明</th><th>邮箱状态 <button type="button" class="column-check" data-stage="mail">检查状态</button></th><th>注册 <button type="button" class="column-check" data-stage="registration">检查注册</button></th><th>激活 <button type="button" class="column-check" data-stage="activation">检查激活</button></th><th>登录 <button type="button" class="column-check" data-stage="login">检查登录</button></th><th>后续人工任务</th><th>凭据</th></tr></thead><tbody id="tasks"></tbody></table><div id="empty" class="empty"><span>▤</span><h4>队列准备好了</h4><p>导入邮箱资料，然后点击“开始批量注册”。</p></div></div>
     <div class="lifecycle-actions"><span>选中已激活账号：</span><button id="followup-todo" class="quiet">设为后续待办</button><button id="followup-done" class="quiet">标记人工已完成</button><button id="followup-skip" class="quiet">跳过后续任务</button></div>
     <div class="table-footer"><span id="selected-count">已选择 0 个</span><div class="button-row"><button id="prev" class="quiet">上一页</button><span id="page-label">1 / 1</span><button id="next" class="quiet">下一页</button></div></div>
    </section>

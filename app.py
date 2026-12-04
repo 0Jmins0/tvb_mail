@@ -11,10 +11,12 @@ import threading
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from automation import BrowserRuntime, Control, DemoRuntime, Engine, MAIL_URL, TaskIssue
+from automation import BrowserRuntime, Control, DemoRuntime, Engine, MAIL_URL, REGISTER_URL, TaskIssue
+from human_portal import HumanSession, HumanSessionManager
 from link_import import fetch_delivery_text, valid_delivery_link
 from core import (ACT_LABELS, FOLLOWUP_LABELS, LABELS, LOGIN_LABELS, MAIL_LABELS, REG_LABELS,
                   Ledger, now, parse_accounts)
@@ -38,6 +40,190 @@ class Service:
         self.operation = None
         self.importing = False
         self.mail_opening = False
+        self.human_sessions = HumanSessionManager()
+        self.max_human_sessions = max(1, min(20, int(os.environ.get('TVB_MAX_HUMAN_SESSIONS', '4'))))
+        self.browser_lock = threading.Lock()
+        self.background_engine = None
+        self.jobs_stop = threading.Event()
+        self.jobs_wake = threading.Event()
+        self.jobs_worker = threading.Thread(target=self.job_loop, daemon=True)
+        self.jobs_worker.start()
+        self.login_failures = {}
+
+    def close(self):
+        self.jobs_stop.set()
+        self.jobs_wake.set()
+        if self.background_engine:
+            self.background_engine.control.stop.set()
+        self.jobs_worker.join(timeout=10)
+        human_stopped = self.human_sessions.close()
+        return not self.jobs_worker.is_alive() and human_stopped
+
+    def job_loop(self):
+        while not self.jobs_stop.is_set():
+            job = None
+            try:
+                job = self.ledger.pop_job()
+                if not job:
+                    self.jobs_wake.wait(1)
+                    self.jobs_wake.clear()
+                    continue
+                account = self.credentials.get(job['email'].lower())
+                if not account:
+                    self.ledger.finish_job(job['id'], 'review')
+                    continue
+                row = self.ledger.get(account.email)
+                if (self.engine and self.engine.current == account.email) or row['status'] == 'authenticating':
+                    self.ledger.finish_job(job['id'], 'queued', delay=5)
+                    continue
+                factory = DemoRuntime if self.demo else lambda: BrowserRuntime(headless=True)
+                engine = Engine(self.ledger, self.event, factory)
+                self.background_engine = engine
+                stage_label = {'mail':'邮箱状态','registration':'注册','activation':'激活','login':'登录'}[job['kind']]
+                self.event(account.email, 'background', f'后台开始检查{stage_label}。')
+                with self.browser_lock:
+                    if self.jobs_stop.is_set():
+                        self.ledger.finish_job(job['id'], 'review')
+                        break
+                    engine.check([account], job['kind'], TVB_PASSWORD, interval=0)
+                self.background_engine = None
+                row = self.ledger.get(account.email)
+                if self.jobs_stop.is_set() or engine.runtime_error:
+                    self.ledger.finish_job(job['id'], 'review')
+                elif job['kind'] == 'activation' and row['activation_status'] == 'awaiting_email' and job['attempts'] < 4:
+                    self.ledger.finish_job(job['id'], 'queued', delay=60)
+                else:
+                    self.ledger.finish_job(job['id'], 'done')
+            except Exception:
+                self.background_engine = None
+                if job:
+                    self.ledger.finish_job(job['id'], 'review')
+                self.event('', 'error', '后台检查中断；详细异常已隐藏。')
+                self.jobs_stop.wait(1)
+
+    def human_candidates(self):
+        return self.ledger.human_candidates()
+
+    def claim_human(self, owner, email=None):
+        if email is not None and (not isinstance(email, str) or not email.strip()):
+            raise ValueError('请选择待验证账号。')
+        with self.lock:
+            existing = self.ledger.human_claim(owner)
+            if not existing and self.human_sessions.active_count() >= self.max_human_sessions:
+                raise ValueError('当前认证窗口已满，请稍后再领取。')
+            claim = self.ledger.claim_next_human(owner, email)
+            if not claim:
+                return None
+            if not self.human_sessions.get(claim['claim_id']):
+                account = self.credentials.get(claim['email'].lower())
+                if not account:
+                    self.ledger.release_human_claim(owner, claim['claim_id'], '缺少邮箱凭据，已放回队列。')
+                    return None
+                session = HumanSession(self.ledger, account, claim, TVB_PASSWORD, self.demo,
+                                       self.event, lambda _email:self.jobs_wake.set(),
+                                       self.human_sessions.remove)
+                try:
+                    self.human_sessions.start(session)
+                except Exception:
+                    self.ledger.release_human_claim(owner, claim['claim_id'], '认证页面启动失败，已放回队列。')
+                    raise ValueError('认证页面未能启动，请稍后重试。') from None
+                self.event(account.email, 'authenticating', f'已由操作员 {owner} 领取，开始 5 分钟认证。')
+            return {'claim_id':claim['claim_id'], 'email':claim['email'],
+                    'deadline':claim['deadline'], 'phase':claim['phase'],
+                    'server_now':time.time()}
+
+    def human_current(self, owner, claim_id=None):
+        claim = self.ledger.human_claim(owner, claim_id)
+        if not claim:
+            return None
+        session = self.human_sessions.get(claim['claim_id'])
+        return {'claim_id':claim['claim_id'], 'email':claim['email'],
+                'deadline':claim['deadline'], 'phase':claim['phase'],
+                'server_now':time.time(),
+                'demo':self.demo,
+                'session':session.snapshot() if session else {'state':'starting','has_frame':False}}
+
+    def human_input(self, owner, claim_id, command):
+        if not self.ledger.human_claim(owner, claim_id):
+            raise ValueError('认证会话不存在或不属于当前操作员。')
+        session = self.human_sessions.get(claim_id)
+        if not session:
+            raise ValueError('认证页面正在准备，请稍候。')
+        session.input(command)
+
+    def human_frame(self, owner, claim_id):
+        if not self.ledger.human_claim(owner, claim_id):
+            return None
+        session = self.human_sessions.get(claim_id)
+        return session.image() if session else None
+
+    def human_release(self, owner, claim_id):
+        if not self.ledger.release_human_claim(owner, claim_id):
+            raise ValueError('当前认证不能放回队列。')
+        self.human_sessions.stop(claim_id)
+        self.event('', 'human_released', f'操作员 {owner} 已放回一个待认证账号。')
+
+    def human_demo_complete(self, owner, claim_id):
+        if not self.demo or not self.ledger.human_claim(owner, claim_id):
+            raise ValueError('认证会话不可用。')
+        session = self.human_sessions.get(claim_id)
+        if not session:
+            raise ValueError('认证页面正在准备，请稍候。')
+        session.demo_complete()
+
+    @staticmethod
+    def manual_claim_view(claim):
+        if not claim:
+            return None
+        return {'claim_id': claim['claim_id'], 'email': claim['email'],
+                'password': TVB_PASSWORD, 'register_url': REGISTER_URL,
+                'deadline': claim['deadline'], 'server_now': time.time()}
+
+    def manual_current(self, owner):
+        return self.manual_claim_view(self.ledger.human_claim(owner, mode='manual'))
+
+    def manual_claim(self, owner):
+        with self.lock:
+            current = self.ledger.human_claim(owner, mode='manual')
+            claim = self.ledger.claim_next_human(owner, mode='manual')
+            if claim and not current:
+                self.event(claim['email'], 'manual_claim', f'操作员 {owner} 已领取，等待手动提交注册。')
+            return self.manual_claim_view(claim)
+
+    def manual_release(self, owner, claim_id):
+        if not self.ledger.release_human_claim(owner, claim_id,
+                '操作员暂不处理，已放回手动注册队列。', mode='manual'):
+            raise ValueError('任务已结束或不属于当前操作员。')
+        self.event('', 'manual_release', f'操作员 {owner} 已放回一个手动注册任务。')
+
+    def manual_complete_next(self, owner, claim_id):
+        with self.lock:
+            completed = self.ledger.complete_manual_human(owner, claim_id)
+            if not completed['already_completed']:
+                self.event(completed['email'], 'manual_complete',
+                           f'操作员 {owner} 已确认手动提交注册；激活检查已入队。')
+            self.jobs_wake.set()
+            current = self.ledger.human_claim(owner, mode='manual')
+            next_claim = self.ledger.claim_next_human(owner, mode='manual')
+            if next_claim and not current:
+                self.event(next_claim['email'], 'manual_claim', f'操作员 {owner} 已领取下一个手动注册任务。')
+            return {'completed_email': completed['email'],
+                    'claim': self.manual_claim_view(next_claim)}
+
+    def operator_login(self, name, password):
+        with self.lock:
+            failures = self.login_failures.get(name, [])
+            failures = [stamp for stamp in failures if time.monotonic() - stamp < 300]
+            if len(failures) >= 5:
+                raise ValueError('登录尝试过多，请 5 分钟后再试。')
+        token = self.ledger.login_operator(name, password)
+        if not token:
+            with self.lock:
+                self.login_failures[name] = failures + [time.monotonic()]
+            raise ValueError('用户名或密码不正确。')
+        with self.lock:
+            self.login_failures.pop(name, None)
+        return token
 
     def running(self):
         return self.worker_active
@@ -73,7 +259,8 @@ class Service:
 
     def work_loop(self, work):
         try:
-            work()
+            with self.browser_lock:
+                work()
             while True:
                 self.drain_human()
                 with self.lock:
@@ -113,6 +300,7 @@ class Service:
                     'paused': bool(self.engine and self.engine.control.pause.is_set()),
                     'current': self.engine.current if self.engine else None,
                     'current_activity': self.engine.activity if self.engine else '',
+                    'background_jobs': self.ledger.job_counts(),
                     'rows': rows, 'events': list(self.events)}
 
     def import_text(self, text):
@@ -184,8 +372,7 @@ class Service:
                 if missing_credentials:
                     raise ValueError('账号只有进度记录，尚未加载邮箱凭据。请导入完整的“邮箱----邮箱密码----Client ID----刷新令牌”后再开始。')
                 raise ValueError('当前账号状态不适合此操作；已提交的账号不会再次注册，可尝试“继续待激活账号”。')
-            runtime_factory = DemoRuntime if self.demo else lambda: BrowserRuntime(
-                self.dashboard_url, self.cdp_endpoint, require_attached=bool(self.cdp_endpoint))
+            runtime_factory = DemoRuntime if self.demo else lambda: BrowserRuntime(headless=True)
             engine = Engine(self.ledger, self.event, runtime_factory)
             operation = 'activation' if mode == 'activation' else 'register'
             self.launch_worker(engine, operation, lambda: engine.run(
@@ -196,8 +383,6 @@ class Service:
 
     def check(self, payload):
         with self.lock:
-            if self.running() or self.importing or self.mail_opening:
-                raise ValueError('已有任务运行中。')
             stage = payload.get('stage')
             if stage not in ('mail', 'registration', 'activation', 'login'):
                 raise ValueError('未知检查阶段。')
@@ -211,14 +396,11 @@ class Service:
                 raise ValueError('部分选中账号尚未保存邮箱凭据，请先导入四字段资料。')
             if not accounts:
                 raise ValueError('选中账号尚未保存邮箱凭据，请先导入四字段资料。')
-            runtime_factory = DemoRuntime if self.demo else lambda: BrowserRuntime(
-                self.dashboard_url, self.cdp_endpoint, require_attached=bool(self.cdp_endpoint))
-            engine = Engine(self.ledger, self.event, runtime_factory)
-            self.launch_worker(engine, 'check', lambda: engine.check(
-                accounts, stage, TVB_PASSWORD, interval=.1 if self.demo else 1,
-                between_accounts=self.drain_human))
+            for account in accounts:
+                self.ledger.enqueue_job(account.email, stage)
+            self.jobs_wake.set()
             stage_name = {'mail':'邮箱状态', 'registration':'注册', 'activation':'激活', 'login':'登录'}[stage]
-            self.event('', 'started', f'开始检查 {len(accounts)} 个账号的{stage_name}阶段。')
+            self.event('', 'started', f'已将 {len(accounts)} 个账号的{stage_name}检查加入后台队列。')
             return {'count': len(accounts)}
 
     def resume_human(self, email):
@@ -286,8 +468,9 @@ class Service:
     def action(self, action, payload):
         with self.lock:
             if action == 'clear_credentials':
-                if self.running() or self.importing or self.mail_opening:
-                    raise ValueError('请先停止当前队列。')
+                if (self.running() or self.importing or self.mail_opening
+                        or self.background_engine or self.human_sessions.active_count()):
+                    raise ValueError('请等待后台检查和人工认证结束后再删除凭据。')
                 self.ledger.clear_accounts()
                 self.credentials.clear()
                 return {}
@@ -335,10 +518,10 @@ class Service:
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, service):
+    def __init__(self, address, service, public_origin=None, handler_class=None):
         self.service, self.token = service, secrets.token_urlsafe(32)
-        super().__init__(address, Handler)
-        self.origin = f'http://127.0.0.1:{self.server_port}'
+        super().__init__(address, handler_class or Handler)
+        self.origin = public_origin or f'http://127.0.0.1:{self.server_port}'
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -347,7 +530,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # Request paths/headers may contain tokens. Never log them.
 
-    def reply(self, status, data, kind='application/json; charset=utf-8', attachment=False):
+    def reply(self, status, data, kind='application/json; charset=utf-8', attachment=False, headers=None):
         if isinstance(data, (dict, list)):
             data = json.dumps(data, ensure_ascii=False).encode('utf-8')
         elif isinstance(data, str):
@@ -359,9 +542,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('X-Frame-Options', 'DENY')
         self.send_header('Referrer-Policy', 'no-referrer')
-        self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'")
+        self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'")
         if attachment:
             self.send_header('Content-Disposition', 'attachment; filename="tvb-results.csv"')
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         try:
             self.wfile.write(data)
@@ -381,11 +566,54 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def operator_token(self):
+        try:
+            cookie = SimpleCookie()
+            cookie.load(self.headers.get('Cookie', ''))
+            return cookie['tvb_operator'].value if 'tvb_operator' in cookie else ''
+        except Exception:
+            return ''
+
+    def operator(self):
+        return self.server.service.ledger.operator_for_token(self.operator_token())
+
+    def operator_required(self):
+        name = self.operator()
+        if not name:
+            self.reply(401, {'error':'请先登录人工验证区。'})
+        return name
+
     def do_GET(self):
         path = urlsplit(self.path).path
-        if not self.allowed(auth=path.startswith('/api/')):
+        is_human = path.startswith('/api/human/') or path == '/human' or path.startswith('/human/session/')
+        if not self.allowed(auth=path.startswith('/api/') and not is_human):
             return
-        if path == '/api/state':
+        if path == '/api/human/me':
+            owner = self.operator_required()
+            if owner:
+                self.reply(200, {'name':owner})
+        elif path == '/api/human/list':
+            owner = self.operator_required()
+            if owner:
+                self.reply(200, {'items':self.server.service.human_candidates()})
+        elif path == '/api/human/current':
+            owner = self.operator_required()
+            if owner:
+                self.reply(200, {'claim':self.server.service.human_current(owner)})
+        elif path == '/api/human/manual/current':
+            owner = self.operator_required()
+            if owner:
+                self.reply(200, {'claim':self.server.service.manual_current(owner)})
+        elif path.startswith('/api/human/frame/'):
+            owner = self.operator_required()
+            if owner:
+                claim_id = path.rsplit('/', 1)[-1]
+                frame = self.server.service.human_frame(owner, claim_id)
+                if frame:
+                    self.reply(200, frame, 'image/jpeg')
+                else:
+                    self.reply(204, b'')
+        elif path == '/api/state':
             self.reply(200, self.server.service.snapshot())
         elif path == '/api/export':
             self.reply(200, self.server.service.ledger.export_csv(), 'text/csv; charset=utf-8', True)
@@ -395,11 +623,28 @@ class Handler(BaseHTTPRequestHandler):
                               '/style.css': ('style.css', 'text/css; charset=utf-8'),
                               '/lifecycle.css': ('lifecycle.css', 'text/css; charset=utf-8')}[path]
             self.reply(200, (ROOT / 'web' / filename).read_bytes(), mime)
+        elif path in ('/human', '/human.js', '/human.css', '/manual', '/manual.js', '/manual.css') or path.startswith('/human/session/'):
+            if path == '/human':
+                filename, mime = 'human.html', 'text/html; charset=utf-8'
+            elif path == '/manual':
+                filename, mime = 'manual.html', 'text/html; charset=utf-8'
+            elif path == '/manual.js':
+                filename, mime = 'manual.js', 'text/javascript; charset=utf-8'
+            elif path == '/manual.css':
+                filename, mime = 'manual.css', 'text/css; charset=utf-8'
+            elif path.startswith('/human/session/'):
+                filename, mime = 'human-session.html', 'text/html; charset=utf-8'
+            elif path == '/human.js':
+                filename, mime = 'human.js', 'text/javascript; charset=utf-8'
+            else:
+                filename, mime = 'human.css', 'text/css; charset=utf-8'
+            self.reply(200, (ROOT / 'web' / filename).read_bytes(), mime)
         else:
             self.reply(404, {'error': '页面不存在。'})
 
     def do_POST(self):
-        if not self.allowed(auth=True):
+        path = urlsplit(self.path).path
+        if not self.allowed(auth=not path.startswith('/api/human/')):
             return
         try:
             if self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
@@ -414,9 +659,44 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length).decode('utf-8'))
             if not isinstance(payload, dict):
                 raise ValueError('请求格式不正确。')
-            path = urlsplit(self.path).path
             service = self.server.service
-            if path == '/api/import':
+            if path == '/api/human/login':
+                token = service.operator_login(payload.get('name'), payload.get('password'))
+                secure = '; Secure' if self.server.origin.startswith('https://') else ''
+                self.reply(200, {'ok':True}, headers={'Set-Cookie':
+                    f'tvb_operator={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200{secure}'})
+                return
+            if path.startswith('/api/human/'):
+                owner = self.operator_required()
+                if not owner:
+                    return
+                if path == '/api/human/claim':
+                    result = {'claim':service.claim_human(owner, payload.get('email'))}
+                elif path == '/api/human/release':
+                    service.human_release(owner, payload.get('claim_id'))
+                    result = {}
+                elif path == '/api/human/input':
+                    service.human_input(owner, payload.get('claim_id'), payload.get('command'))
+                    result = {}
+                elif path == '/api/human/demo-complete':
+                    service.human_demo_complete(owner, payload.get('claim_id'))
+                    result = {}
+                elif path == '/api/human/manual/claim':
+                    result = {'claim':service.manual_claim(owner)}
+                elif path == '/api/human/manual/release':
+                    service.manual_release(owner, payload.get('claim_id'))
+                    result = {}
+                elif path == '/api/human/manual/next':
+                    result = service.manual_complete_next(owner, payload.get('claim_id'))
+                elif path == '/api/human/logout':
+                    service.ledger.logout_operator(self.operator_token())
+                    self.reply(200, {'ok':True}, headers={'Set-Cookie':
+                        'tvb_operator=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0'})
+                    return
+                else:
+                    self.reply(404, {'error':'接口不存在。'})
+                    return
+            elif path == '/api/import':
                 result = service.import_text(payload.get('text'))
             elif path == '/api/import-link':
                 result = service.import_link(payload.get('url'))
@@ -430,6 +710,10 @@ class Handler(BaseHTTPRequestHandler):
                 result = service.check(payload)
             elif path == '/api/action':
                 result = service.action(payload.get('action'), payload)
+            elif path == '/api/operators':
+                service.ledger.add_operator(payload.get('name'), payload.get('password'))
+                service.event('', 'operator', '已创建或更新操作员账号。')
+                result = {}
             elif path == '/api/shutdown':
                 if service.importing or service.mail_opening:
                     raise ValueError('正在读取邮箱，请等待完成后退出。')
@@ -448,6 +732,28 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(400, {'error': str(exc)})
         except Exception:
             self.reply(500, {'error': '本地操作失败；未返回可能包含凭据的异常详情。'})
+
+
+class HumanAPIHandler(Handler):
+    """Public listener exposes only operator-owned manual registration endpoints."""
+
+    GET_PATHS = frozenset(('/api/human/me', '/api/human/manual/current'))
+    POST_PATHS = frozenset(('/api/human/login', '/api/human/logout',
+                            '/api/human/manual/claim', '/api/human/manual/release',
+                            '/api/human/manual/next'))
+
+    def do_GET(self):
+        path = urlsplit(self.path).path
+        if path not in self.GET_PATHS:
+            self.reply(404, {'error': '页面不存在。'})
+            return
+        super().do_GET()
+
+    def do_POST(self):
+        if urlsplit(self.path).path not in self.POST_PATHS:
+            self.reply(404, {'error': '接口不存在。'})
+            return
+        super().do_POST()
 
 
 def launch_control_browser(url):
@@ -484,14 +790,62 @@ def launch_control_browser(url):
     return None, None, None
 
 
+def local_origin(value):
+    """Accept an HTTP origin only for a named loopback host reached by SSH."""
+    try:
+        origin = urlsplit(value)
+        port = origin.port
+    except ValueError:
+        raise ValueError('本机访问地址格式不正确。') from None
+    if (origin.scheme != 'http' or not origin.hostname
+            or not origin.hostname.endswith('.localhost')
+            or not origin.hostname[:-len('.localhost')]
+            or port is None or origin.username or origin.password
+            or origin.path not in ('', '/') or origin.query or origin.fragment):
+        raise ValueError('本机访问地址应为 http://名称.localhost:端口。')
+    return value.rstrip('/')
+
+
 def main():
     os.umask(0o077)
     p = argparse.ArgumentParser()
     p.add_argument('--demo', action='store_true', help='不连接第三方的界面演示')
     p.add_argument('--no-open', action='store_true')
     p.add_argument('--port', type=int, default=0)
+    p.add_argument('--human-port', type=int, default=None,
+                   help='只提供人工验证接口的本机端口，供 Tunnel 转发')
+    p.add_argument('--human-origin', default=None,
+                   help='Vercel 验证网页的固定 HTTPS 地址')
     p.add_argument('--data-dir', type=Path, default=None)
+    origin_options = p.add_mutually_exclusive_group()
+    origin_options.add_argument('--public-origin', default=None,
+                                help='反向代理的 HTTPS 地址，例如 https://example.com；服务仍只监听本机')
+    origin_options.add_argument('--local-origin', default=None,
+                                help='经 SSH 隧道访问的 Mac 本机地址，例如 http://tvb-mail.localhost:18765')
     args = p.parse_args()
+    if (args.human_port is None) != (args.human_origin is None):
+        p.error('--human-port 和 --human-origin 必须一起设置。')
+    if args.human_port is not None and not 1 <= args.human_port <= 65535:
+        p.error('--human-port 必须是 1–65535 的端口。')
+    if args.human_origin and (args.public_origin or args.local_origin):
+        p.error('独立人工验证接口不能与管理面板的公网地址选项同时使用。')
+    if args.public_origin:
+        origin = urlsplit(args.public_origin)
+        if (origin.scheme != 'https' or not origin.netloc or origin.path not in ('','/')
+                or origin.query or origin.fragment or origin.username or origin.password):
+            p.error('--public-origin 需要不带路径的 HTTPS 地址。')
+        args.public_origin = args.public_origin.rstrip('/')
+    if args.local_origin:
+        try:
+            args.local_origin = local_origin(args.local_origin)
+        except ValueError as exc:
+            p.error(str(exc))
+    if args.human_origin:
+        origin = urlsplit(args.human_origin)
+        if (origin.scheme != 'https' or not origin.netloc or origin.path not in ('','/')
+                or origin.query or origin.fragment or origin.username or origin.password):
+            p.error('--human-origin 需要不带路径的 HTTPS 地址。')
+        args.human_origin = args.human_origin.rstrip('/')
     data = args.data_dir or ROOT / ('demo-data' if args.demo else 'data')
     data.mkdir(parents=True, exist_ok=True)
     # macOS/Linux single instance guard, without leaving stale PID locks.
@@ -508,14 +862,28 @@ def main():
     service = Service(ledger, args.demo)
     if args.demo:
         service.import_text('demo@example.com----DEMO_ONLY----00000000-0000-0000-0000-000000000001----DEMO_ONLY')
-    server = Server(('127.0.0.1', args.port), service)
+    server = Server(('127.0.0.1', args.port), service,
+                    public_origin=args.public_origin or args.local_origin)
+    human_server = (Server(('127.0.0.1', args.human_port), service,
+                           public_origin=args.human_origin, handler_class=HumanAPIHandler)
+                    if args.human_port is not None else None)
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    human_thread = (threading.Thread(target=human_server.serve_forever, daemon=True)
+                    if human_server else None)
     server_thread.start()
+    if human_thread:
+        human_thread.start()
     link = server.origin + '/#' + server.token
     service.dashboard_url = link
+    dashboard_link_file = data / 'current-dashboard.url'
+    dashboard_link_file.parent.mkdir(parents=True, exist_ok=True)
+    dashboard_link_file.write_text(link + '\n', encoding='utf-8')
+    dashboard_link_file.chmod(0o600)
     browser_process = browser_profile = None
     print('TVB 批量注册工具已启动。' + ('【模拟演示，不会注册真实账号】' if args.demo else ''))
     print('本机控制面板：' + link)
+    if human_server:
+        print(f'人工验证专用接口：127.0.0.1:{human_server.server_port} → {human_server.origin}')
     print('请保留此窗口；可在界面点“退出工具”正常关闭。')
     if not args.no_open:
         if not args.demo:
@@ -533,12 +901,18 @@ def main():
         server.shutdown()
         server_thread.join(timeout=5)
     finally:
+        dashboard_link_file.unlink(missing_ok=True)
+        if human_server:
+            human_server.shutdown()
+            human_thread.join(timeout=5)
+            human_server.server_close()
         if service.running():
             service.engine.control.stop.set()
             service.engine.control.pause.clear()
             service.worker.join(timeout=60)
         server.server_close()
-        if not service.running():
+        stopped = service.close()
+        if not service.running() and stopped:
             ledger.close()
         if browser_process is not None:
             if browser_process.poll() is None:

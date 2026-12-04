@@ -4,6 +4,10 @@ __pycache__/
 .venv/
 .playwright-browsers/
 .vercel/
+.vercel-cli/
+vercel-human/
+.tools/
+.playwright-cli/
 
 # Local account data, exports, and demo state
 data/

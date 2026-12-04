@@ -1,11 +1,15 @@
 """Credential parsing and durable task state. No browser dependency."""
 import csv
+import hashlib
+import hmac
 import io
 import json
 import os
 import re
+import secrets
 import sqlite3
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -16,7 +20,7 @@ TZ = timezone(timedelta(hours=8))
 MAX_ACCOUNTS = 5000
 LABELS = {
     'queued': '等待处理', 'checking': '检查邮箱', 'filling': '填写注册',
-    'human': '待人机验证', 'submitting': '正在提交', 'awaiting_email': '等待激活邮件',
+    'human': '待人机验证', 'authenticating': '正在认证', 'submitting': '正在提交', 'awaiting_email': '等待激活邮件',
     'activating': '打开激活链接', 'login_check': '验证登录', 'success': '已激活',
     'review': '需要核对', 'failed': '未提交／失败', 'stopped': '已停止',
     'existing': '已有注册记录',
@@ -164,6 +168,23 @@ class Ledger:
             mail_password TEXT NOT NULL,
             client_id TEXT NOT NULL,
             refresh_token TEXT NOT NULL)''')
+        self.db.execute('''CREATE TABLE IF NOT EXISTS operators (
+            name TEXT PRIMARY KEY, salt BLOB NOT NULL, password_hash BLOB NOT NULL)''')
+        self.db.execute('''CREATE TABLE IF NOT EXISTS operator_sessions (
+            token_hash TEXT PRIMARY KEY, name TEXT NOT NULL, expires_at REAL NOT NULL)''')
+        self.db.execute('''CREATE TABLE IF NOT EXISTS human_claims (
+            claim_id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL COLLATE NOCASE,
+            owner TEXT UNIQUE NOT NULL, deadline REAL NOT NULL,
+            phase TEXT NOT NULL DEFAULT 'verifying',
+            mode TEXT NOT NULL DEFAULT 'browser')''')
+        self.db.execute('''CREATE TABLE IF NOT EXISTS manual_completions (
+            claim_id TEXT PRIMARY KEY, email TEXT NOT NULL COLLATE NOCASE,
+            owner TEXT NOT NULL, completed_at TEXT NOT NULL)''')
+        self.db.execute('''CREATE TABLE IF NOT EXISTS jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL COLLATE NOCASE,
+            kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued',
+            run_after REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(email,kind))''')
         columns = {row['name'] for row in self.db.execute('PRAGMA table_info(tasks)')}
         migrations = {
             'mail_status': "TEXT NOT NULL DEFAULT 'unknown'",
@@ -176,9 +197,18 @@ class Ledger:
         for column, definition in migrations.items():
             if column not in columns:
                 self.db.execute(f'ALTER TABLE tasks ADD COLUMN {column} {definition}')
+        claim_columns = {row['name'] for row in self.db.execute('PRAGMA table_info(human_claims)')}
+        if 'mode' not in claim_columns:
+            self.db.execute("ALTER TABLE human_claims ADD COLUMN mode TEXT NOT NULL DEFAULT 'browser'")
         self.db.commit()
         # A crash cannot turn a potentially submitted task back into a fresh registration.
         with self.lock, self.db:
+            # Browser sessions cannot survive a restart. Manual claims remain owned by their operator.
+            self.db.execute("""UPDATE tasks SET status='human', note='认证会话已中断，请重新领取。'
+                WHERE status='authenticating' AND submitted_at IS NULL AND
+                email NOT IN (SELECT email FROM human_claims WHERE mode='manual')""")
+            self.db.execute("DELETE FROM human_claims WHERE mode='browser'")
+            self.db.execute("UPDATE jobs SET state='review' WHERE state='running'")
             self.db.execute("UPDATE tasks SET status='review', note='上次操作中断；先核对网站，未自动重试。' WHERE status IN ('submitting','activating','login_check')")
             self.db.execute("UPDATE tasks SET status='review', note='上次继续激活时中断；保留原提交时间，未重新注册。' WHERE status IN ('checking','filling','human') AND submitted_at IS NOT NULL")
             self.db.execute("UPDATE tasks SET status='queued', note='可重新检查邮箱。' WHERE status IN ('checking','filling') AND submitted_at IS NULL")
@@ -319,6 +349,224 @@ class Ledger:
             if cur.rowcount != 1:
                 raise ValueError('已有提交记录，未重复提交。')
         return stamp
+
+    def add_operator(self, name, password):
+        if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_-]{2,32}', name):
+            raise ValueError('操作员名称须为 2–32 位字母、数字、下划线或连字符。')
+        if not isinstance(password, str) or not password:
+            raise ValueError('操作员密码不能为空。')
+        salt = os.urandom(16)
+        digest = hashlib.pbkdf2_hmac('sha256', password.encode(), salt, 260_000)
+        with self.lock, self.db:
+            self.db.execute('''INSERT INTO operators(name,salt,password_hash) VALUES(?,?,?)
+                ON CONFLICT(name) DO UPDATE SET salt=excluded.salt,password_hash=excluded.password_hash''',
+                (name, salt, digest))
+            self.db.execute('DELETE FROM operator_sessions WHERE name=?', (name,))
+
+    def login_operator(self, name, password):
+        if not isinstance(name, str) or not isinstance(password, str):
+            return None
+        with self.lock:
+            row = self.db.execute('SELECT salt,password_hash FROM operators WHERE name=?', (name,)).fetchone()
+        if not row:
+            return None
+        digest = hashlib.pbkdf2_hmac('sha256', password.encode(), row['salt'], 260_000)
+        if not hmac.compare_digest(digest, row['password_hash']):
+            return None
+        token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        with self.lock, self.db:
+            self.db.execute('INSERT INTO operator_sessions VALUES(?,?,?)',
+                            (token_hash, name, time.time() + 12 * 3600))
+        return token
+
+    def operator_for_token(self, token):
+        if not token or len(token) > 200:
+            return None
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        with self.lock:
+            row = self.db.execute('SELECT name FROM operator_sessions WHERE token_hash=? AND expires_at>?',
+                                  (token_hash, time.time())).fetchone()
+        return row['name'] if row else None
+
+    def logout_operator(self, token):
+        if token:
+            with self.lock, self.db:
+                self.db.execute('DELETE FROM operator_sessions WHERE token_hash=?',
+                                (hashlib.sha256(token.encode()).hexdigest(),))
+
+    def _expire_claims_locked(self):
+        expired = [row['claim_id'] for row in self.db.execute(
+            "SELECT claim_id FROM human_claims WHERE phase='verifying' AND deadline<=?", (time.time(),))]
+        if expired:
+            self.db.execute('''UPDATE tasks SET status='human', note='认证超过 5 分钟，请重新领取。', updated_at=?
+                WHERE status='authenticating' AND submitted_at IS NULL AND
+                email IN (SELECT email FROM human_claims WHERE phase='verifying' AND deadline<=?)''',
+                (now(), time.time()))
+            self.db.execute("DELETE FROM human_claims WHERE phase='verifying' AND deadline<=?", (time.time(),))
+        return expired
+
+    def expire_claims(self):
+        with self.lock, self.db:
+            return self._expire_claims_locked()
+
+    def human_candidates(self):
+        with self.lock:
+            return [dict(row) for row in self.db.execute('''SELECT t.email
+                FROM tasks t JOIN credentials c ON c.email=t.email
+                WHERE t.status='human' AND t.submitted_at IS NULL
+                ORDER BY t.rowid LIMIT 200''')]
+
+    def claim_next_human(self, owner, email=None, mode='browser'):
+        if mode not in ('browser', 'manual'):
+            raise ValueError('未知认证方式。')
+        with self.lock, self.db:
+            self._expire_claims_locked()
+            active = self.db.execute('SELECT * FROM human_claims WHERE owner=?', (owner,)).fetchone()
+            if active:
+                if active['mode'] != mode:
+                    raise ValueError('请先完成当前方式领取的认证任务。')
+                if email and active['email'].lower() != email.lower():
+                    raise ValueError('请先完成或放回当前认证任务。')
+                return dict(active)
+            row = self.db.execute('''SELECT t.email FROM tasks t JOIN credentials c ON c.email=t.email
+                WHERE t.status='human' AND t.submitted_at IS NULL
+                AND (? IS NULL OR t.email=? COLLATE NOCASE)
+                ORDER BY t.rowid LIMIT 1''', (email, email)).fetchone()
+            if not row:
+                if email:
+                    raise ValueError('该账号已被领取或不再需要人工验证。')
+                return None
+            claim_id = secrets.token_urlsafe(24)
+            deadline = time.time() + (1800 if mode == 'manual' else 300)
+            self.db.execute('INSERT INTO human_claims(claim_id,email,owner,deadline,mode) VALUES(?,?,?,?,?)',
+                            (claim_id, row['email'], owner, deadline, mode))
+            note = '操作员正在自己设备上提交注册。' if mode == 'manual' else '正在人工认证。'
+            self.db.execute("UPDATE tasks SET status='authenticating', note=?, updated_at=? WHERE email=?",
+                            (note, now(), row['email']))
+            return {'claim_id': claim_id, 'email': row['email'], 'owner': owner,
+                    'deadline': deadline, 'phase': 'verifying', 'mode': mode}
+
+    def human_claim(self, owner, claim_id=None, mode='browser'):
+        with self.lock, self.db:
+            self._expire_claims_locked()
+            query = 'SELECT * FROM human_claims WHERE owner=? AND mode=?'
+            params = (owner, mode)
+            if claim_id:
+                query += ' AND claim_id=?'
+                params = (owner, mode, claim_id)
+            row = self.db.execute(query, params).fetchone()
+            return dict(row) if row else None
+
+    def release_human_claim(self, owner, claim_id, note='已放回待认证队列。', mode='browser'):
+        with self.lock, self.db:
+            row = self.db.execute('SELECT * FROM human_claims WHERE owner=? AND claim_id=? AND mode=?',
+                                  (owner, claim_id, mode)).fetchone()
+            if not row or row['phase'] != 'verifying':
+                return False
+            self.db.execute("UPDATE tasks SET status='human', note=?, updated_at=? WHERE email=? AND submitted_at IS NULL",
+                            (note, now(), row['email']))
+            self.db.execute('DELETE FROM human_claims WHERE claim_id=?', (claim_id,))
+            return True
+
+    def claim_human_submission(self, owner, claim_id):
+        with self.lock, self.db:
+            row = self.db.execute('''SELECT * FROM human_claims WHERE owner=? AND claim_id=?
+                AND mode='browser' AND phase='verifying' AND deadline>?''',
+                (owner, claim_id, time.time())).fetchone()
+            if not row:
+                raise ValueError('认证已超时或已被领取。')
+            stamp = now()
+            updated = self.db.execute('''UPDATE tasks SET status='submitting',
+                note='已记录提交意图；结果不明时禁止自动重试。', submitted_at=?, updated_at=?
+                WHERE email=? AND status='authenticating' AND submitted_at IS NULL''',
+                (stamp, stamp, row['email']))
+            if updated.rowcount != 1:
+                raise ValueError('已有提交记录，未重复提交。')
+            self.db.execute("UPDATE human_claims SET phase='submitting' WHERE claim_id=?", (claim_id,))
+            return row['email']
+
+    def finish_human_claim(self, owner, claim_id):
+        with self.lock, self.db:
+            self.db.execute('DELETE FROM human_claims WHERE owner=? AND claim_id=?', (owner, claim_id))
+
+    def complete_human_registration(self, owner, claim_id):
+        """Commit accepted submission and its activation job together."""
+        with self.lock, self.db:
+            row = self.db.execute("SELECT email FROM human_claims WHERE owner=? AND claim_id=? AND mode='browser' AND phase='submitting'",
+                                  (owner, claim_id)).fetchone()
+            if not row:
+                raise ValueError('注册提交记录不匹配。')
+            email = row['email']
+            updated = self.db.execute('''UPDATE tasks SET status='awaiting_email',registration_status='confirmed',
+                activation_status='awaiting_email',note='注册页面已确认提交；激活检查已加入后台队列。',updated_at=?
+                WHERE email=? AND status='submitting' AND submitted_at IS NOT NULL''', (now(), email))
+            if updated.rowcount != 1:
+                raise ValueError('注册提交状态不匹配。')
+            self.db.execute('''INSERT INTO jobs(email,kind,state,run_after) VALUES(?,'activation','queued',?)
+                ON CONFLICT(email,kind) DO UPDATE SET state='queued',run_after=excluded.run_after''',
+                (email, time.time()))
+            self.db.execute('DELETE FROM human_claims WHERE claim_id=?', (claim_id,))
+            return email
+
+    def complete_manual_human(self, owner, claim_id):
+        """Record an operator-confirmed registration and queue activation atomically."""
+        with self.lock, self.db:
+            self._expire_claims_locked()
+            done = self.db.execute('SELECT email FROM manual_completions WHERE owner=? AND claim_id=?',
+                                   (owner, claim_id)).fetchone()
+            if done:
+                return {'email': done['email'], 'already_completed': True}
+            claim = self.db.execute('''SELECT email FROM human_claims WHERE owner=? AND claim_id=?
+                AND mode='manual' AND phase='verifying' AND deadline>?''',
+                (owner, claim_id, time.time())).fetchone()
+            if not claim:
+                raise ValueError('任务已过期或不属于当前操作员，请返回页面重新领取。')
+            email, stamp = claim['email'], now()
+            updated = self.db.execute('''UPDATE tasks SET status='awaiting_email',
+                registration_status='confirmed', activation_status='awaiting_email',
+                note=?, submitted_at=?, updated_at=?
+                WHERE email=? AND status='authenticating' AND submitted_at IS NULL''',
+                (f'操作员 {owner} 已确认在自己浏览器提交注册申请；正在检查激活邮件。',
+                 stamp, stamp, email))
+            if updated.rowcount != 1:
+                raise ValueError('此账号已有提交记录，未重复注册。')
+            self.db.execute('''INSERT INTO jobs(email,kind,state,run_after) VALUES(?,'activation','queued',?)
+                ON CONFLICT(email,kind) DO UPDATE SET state='queued',run_after=excluded.run_after''',
+                (email, time.time()))
+            self.db.execute('INSERT INTO manual_completions(claim_id,email,owner,completed_at) VALUES(?,?,?,?)',
+                            (claim_id, email, owner, stamp))
+            self.db.execute('DELETE FROM human_claims WHERE claim_id=?', (claim_id,))
+            return {'email': email, 'already_completed': False}
+
+    def enqueue_job(self, email, kind, delay=0):
+        if kind not in ('activation', 'mail', 'registration', 'login'):
+            raise ValueError('未知后台任务。')
+        with self.lock, self.db:
+            self.db.execute('''INSERT INTO jobs(email,kind,state,run_after) VALUES(?,?,'queued',?)
+                ON CONFLICT(email,kind) DO UPDATE SET state='queued',run_after=excluded.run_after,attempts=0
+                WHERE jobs.state IN ('done','review','queued')''', (email, kind, time.time()+delay))
+
+    def pop_job(self):
+        with self.lock, self.db:
+            row = self.db.execute("SELECT * FROM jobs WHERE state='queued' AND run_after<=? ORDER BY run_after,id LIMIT 1",
+                                  (time.time(),)).fetchone()
+            if not row:
+                return None
+            self.db.execute("UPDATE jobs SET state='running',attempts=attempts+1 WHERE id=?", (row['id'],))
+            return dict(row)
+
+    def finish_job(self, job_id, state='done', delay=0):
+        if state not in ('done','review','queued'):
+            raise ValueError('未知后台任务状态。')
+        with self.lock, self.db:
+            self.db.execute('UPDATE jobs SET state=?,run_after=? WHERE id=?',
+                            (state, time.time()+delay, job_id))
+
+    def job_counts(self):
+        with self.lock:
+            return {r['state']:r['count'] for r in self.db.execute(
+                'SELECT state,COUNT(*) AS count FROM jobs GROUP BY state')}
 
     def export_csv(self):
         out = io.StringIO()

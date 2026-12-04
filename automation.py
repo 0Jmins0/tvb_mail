@@ -69,10 +69,11 @@ def guard(page):
 
 class BrowserRuntime:
     verification_source = 'browser'
-    def __init__(self, dashboard_url=None, cdp_endpoint=None, require_attached=False):
+    def __init__(self, dashboard_url=None, cdp_endpoint=None, require_attached=False, headless=False):
         self.dashboard_url = dashboard_url
         self.cdp_endpoint = cdp_endpoint
         self.require_attached = require_attached
+        self.headless = headless
 
     def __enter__(self):
         from playwright.sync_api import sync_playwright
@@ -91,7 +92,11 @@ class BrowserRuntime:
             if not self.attached:
                 if self.require_attached:
                     raise RuntimeError('当前任务浏览器不可用。')
-                self.browser = self.pw.chromium.launch(headless=False)
+                options = {'headless': self.headless}
+                if self.headless:
+                    # start.command installs full Chromium without the separate headless shell.
+                    options['channel'] = 'chromium'
+                self.browser = self.pw.chromium.launch(**options)
                 self.context = self.browser.new_context(locale='zh-TW', timezone_id='Asia/Shanghai')
             self.context.set_default_timeout(12000)
             base_url = self.dashboard_url.split('#', 1)[0] if self.dashboard_url else None
@@ -347,6 +352,7 @@ class Engine:
     def check(self, accounts, stage, password, interval=1, between_accounts=None):
         stage_name = {'mail': '邮箱状态', 'registration': '注册',
                       'activation': '激活', 'login': '登录'}
+        self.runtime_error = False
         try:
             with self.runtime_factory() as runtime:
                 for index, account in enumerate(accounts):
@@ -437,6 +443,7 @@ class Engine:
         except Cancelled:
             pass
         except Exception:
+            self.runtime_error = True
             self.notify('', 'error', '阶段检查中断；请核对浏览器和任务状态。')
         finally:
             self.current = None

@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>账号认证 · TVB</title><link rel="stylesheet" href="/human.css"><script src="/human.js" defer></script></head>
+<body><main class="viewer"><header><div class="viewer-heading"><h1>账号认证</h1><a href="/human" class="action subtle">返回列表</a></div><p id="viewer-status">正在连接服务器浏览器……</p></header>
+<div id="view-controls" class="viewer-actions"><span id="viewer-email"></span><span id="viewer-deadline"></span>
+<button id="viewer-release" class="subtle">放回队列</button>
+<button id="view-toggle" class="subtle" type="button">全屏操作</button>
+<button id="zoom-out" class="subtle" type="button" aria-label="缩小画面">−</button>
+<span id="zoom-label">100%</span>
+<button id="zoom-in" class="subtle" type="button" aria-label="放大画面">＋</button>
+<button id="touch-drag" class="subtle" type="button" hidden>触控拖动：关</button>
+<input id="remote-text" aria-label="输入到远程画面" placeholder="先点画面中的输入框" maxlength="200" autocomplete="off">
+<button id="send-text" class="subtle" type="button">发送文字</button></div>
+<div id="screen-wrap" class="screen-wrap"><img id="screen" alt="服务器浏览器中的 TVB 注册页面" draggable="false"></div>
+<p id="viewer-hint" class="hint">请在画面中完成人机验证。通过后工具会自动提交注册并检查激活。电脑可点击、拖动并使用键盘；手机可放大后点按，滑块验证时打开“触控拖动”。</p>
+<button id="demo-complete" hidden>演示：验证完成</button>
+<p id="viewer-error" role="alert" hidden></p></main></body></html>

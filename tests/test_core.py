@@ -2,18 +2,112 @@ import tempfile
 import unittest
 import sqlite3
 import stat
+import json
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 from core import (ACT_LABELS, LOGIN_LABELS, REG_LABELS, Ledger, TZ, csv_cell,
                   links_in, new_link, parse_accounts, valid_link, valid_password)
-from link_import import delivery_page_url, valid_delivery_link
+from link_import import delivery_page_url, fetch_delivery_text, valid_delivery_link
 
 
 ROW = 'person@example.com----MAIL_SECRET----00000000-0000-0000-0000-000000000001----TOKEN_SECRET'
 
 
 class CoreTests(unittest.TestCase):
+    def test_operator_can_use_any_nonempty_password(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Ledger(Path(directory)/'tasks.db')
+            ledger.add_operator('op', '1')
+            self.assertIsNotNone(ledger.login_operator('op', '1'))
+            with self.assertRaises(ValueError):
+                ledger.add_operator('op', '')
+            self.assertIsNotNone(ledger.login_operator('op', '1'))
+            ledger.close()
+
+    def test_manual_claim_completion_is_owned_atomic_and_survives_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'tasks.db'
+            ledger = Ledger(path)
+            accounts, _ = parse_accounts('\n'.join((ROW, ROW.replace('person@example.com','other@example.com'))))
+            ledger.import_accounts(accounts)
+            for account in accounts:
+                ledger.set(account.email, 'human', '待人机验证')
+            first = ledger.claim_next_human('alice', mode='manual')
+            second = ledger.claim_next_human('bob', mode='manual')
+            self.assertNotEqual(first['email'], second['email'])
+            self.assertIsNone(ledger.human_claim('alice'))
+            with self.assertRaises(ValueError):
+                ledger.claim_next_human('alice', mode='browser')
+            with self.assertRaises(ValueError):
+                ledger.complete_manual_human('bob', first['claim_id'])
+            completed = ledger.complete_manual_human('alice', first['claim_id'])
+            self.assertFalse(completed['already_completed'])
+            self.assertEqual(ledger.get(first['email'])['status'], 'awaiting_email')
+            self.assertEqual(ledger.get(first['email'])['registration_status'], 'confirmed')
+            self.assertEqual(ledger.job_counts().get('queued'), 1)
+            self.assertTrue(ledger.complete_manual_human('alice', first['claim_id'])['already_completed'])
+            self.assertEqual(ledger.job_counts().get('queued'), 1)
+            ledger.close()
+            ledger = Ledger(path)
+            self.assertEqual(ledger.human_claim('bob', mode='manual')['claim_id'], second['claim_id'])
+            self.assertEqual(ledger.get(second['email'])['status'], 'authenticating')
+            self.assertTrue(ledger.complete_manual_human('alice', first['claim_id'])['already_completed'])
+            ledger.close()
+
+    def test_operator_claims_are_unique_expire_and_submit_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Ledger(Path(directory)/'tasks.db')
+            accounts, _ = parse_accounts('\n'.join((ROW, ROW.replace('person@example.com','other@example.com'))))
+            ledger.import_accounts(accounts)
+            for account in accounts:
+                ledger.set(account.email, 'human', '待人机验证')
+            ledger.add_operator('alice', 'long-test-password-one')
+            token = ledger.login_operator('alice', 'long-test-password-one')
+            self.assertEqual(ledger.operator_for_token(token), 'alice')
+            self.assertEqual(len(ledger.human_candidates()), 2)
+            first = ledger.claim_next_human('alice', 'other@example.com')
+            self.assertEqual(first['email'], 'other@example.com')
+            self.assertEqual(ledger.claim_next_human('alice', 'other@example.com')['claim_id'], first['claim_id'])
+            with self.assertRaises(ValueError):
+                ledger.claim_next_human('alice', 'person@example.com')
+            second = ledger.claim_next_human('bob', 'person@example.com')
+            self.assertNotEqual(first['email'], second['email'])
+            self.assertEqual(ledger.human_candidates(), [])
+            self.assertEqual(ledger.get(first['email'])['status'], 'authenticating')
+            with self.assertRaises(ValueError):
+                ledger.claim_human_submission('bob', first['claim_id'])
+            ledger.claim_human_submission('alice', first['claim_id'])
+            with self.assertRaises(ValueError):
+                ledger.claim_human_submission('alice', first['claim_id'])
+            ledger.complete_human_registration('alice', first['claim_id'])
+            self.assertEqual(ledger.get(first['email'])['status'], 'awaiting_email')
+            self.assertEqual(ledger.job_counts().get('queued'), 1)
+            ledger.db.execute('UPDATE human_claims SET deadline=0 WHERE claim_id=?', (second['claim_id'],))
+            self.assertEqual(ledger.expire_claims(), [second['claim_id']])
+            self.assertEqual(ledger.get(second['email'])['status'], 'human')
+            ledger.logout_operator(token)
+            self.assertIsNone(ledger.operator_for_token(token))
+            ledger.close()
+
+    def test_restart_releases_interrupted_claim_and_reviews_running_job(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'tasks.db'
+            ledger=Ledger(path)
+            account=parse_accounts(ROW)[0][0]
+            ledger.import_accounts([account])
+            ledger.set(account.email,'human','待认证')
+            claim=ledger.claim_next_human('alice')
+            ledger.enqueue_job(account.email,'mail')
+            self.assertIsNotNone(ledger.pop_job())
+            ledger.close()
+            ledger=Ledger(path)
+            self.assertEqual(ledger.get(account.email)['status'],'human')
+            self.assertIsNone(ledger.human_claim('alice',claim['claim_id']))
+            self.assertEqual(ledger.job_counts().get('review'),1)
+            ledger.close()
+
     def test_displayed_stage_labels_are_three_clear_states(self):
         self.assertEqual(set(REG_LABELS.values()), {'未检查', '未注册', '已注册'})
         self.assertEqual(set(ACT_LABELS.values()), {'未检查', '未激活', '已激活'})
@@ -32,6 +126,38 @@ class CoreTests(unittest.TestCase):
                     good.replace('token=', 'other='), direct + '?next=evil',
                     direct.replace('mai.91kami.com', 'mai.91kami.com.evil.test')):
             self.assertFalse(valid_delivery_link(bad))
+
+    def test_delivery_link_reads_account_rows_without_browser(self):
+        class Response:
+            def __enter__(self):
+                return self
+            def __exit__(self, *_):
+                pass
+            def read(self, *_):
+                return json.dumps({'IsSuccess': True, 'Data': json.dumps([
+                    {'CardPwdArr': [{'c': ROW}, {'c': ROW.replace('person@example.com', 'other@example.com')}]}
+                ])}).encode()
+        url = 'https://mai.91kami.com/cpd/' + 'a' * 32 + '.aspx'
+        with patch('link_import.urlopen', return_value=Response()) as open_url:
+            self.assertEqual(fetch_delivery_text(url).splitlines(),
+                             [ROW, ROW.replace('person@example.com', 'other@example.com')])
+            request = open_url.call_args.args[0]
+            self.assertEqual(request.full_url, 'https://mai.91kami.com/api/Cpd/Detail')
+            self.assertEqual(json.loads(request.data)['token'], 'a' * 32)
+
+    def test_delivery_link_rejects_invalid_response_without_leaking_data(self):
+        class Response:
+            def __enter__(self):
+                return self
+            def __exit__(self, *_):
+                pass
+            def read(self, *_):
+                return b'{"IsSuccess":false,"Error_Msg":"PRIVATE_TOKEN"}'
+        url = 'https://mai.91kami.com/cpd/' + 'a' * 32 + '.aspx'
+        with patch('link_import.urlopen', return_value=Response()):
+            with self.assertRaisesRegex(ValueError, '无法读取') as raised:
+                fetch_delivery_text(url)
+            self.assertNotIn('PRIVATE_TOKEN', str(raised.exception))
 
     def test_credentials_persist_update_and_clear_without_resetting_progress(self):
         with tempfile.TemporaryDirectory() as directory:

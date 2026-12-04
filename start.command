@@ -20,6 +20,8 @@ if [ -z "${HTTPS_PROXY:-}" ] && command -v nc >/dev/null 2>&1 && nc -G 1 -z 127.
   printf '已使用本机代理 127.0.0.1:7890 下载依赖。\n'
 fi
 export PLAYWRIGHT_BROWSERS_PATH="$PWD/.playwright-browsers"
+# 从本机终端启动时，人工验证会话显示为可直接操作的浏览器窗口。
+export TVB_HUMAN_HEADLESS="${TVB_HUMAN_HEADLESS:-0}"
 if [ ! -x .venv/bin/python ]; then
   "$PYTHON_BIN" -m venv .venv
 fi
