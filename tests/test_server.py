@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
-from app import Server, Service, load_tvb_password
+from app import Server, Service
 from automation import TaskIssue
 from core import Ledger, parse_accounts
 
@@ -155,16 +155,6 @@ class ServerTests(unittest.TestCase):
         self.assertIn("frame-ancestors 'none'", headers['Content-Security-Policy'])
         self.assertEqual(self.request('/lifecycle.css', token=False)[0], 200)
         self.assertEqual(self.request('/../app.py')[0], 404)
-
-    def test_password_is_local_and_only_in_authenticated_state(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'tvb_password.txt'
-            path.write_text('LOCAL_TEST_PASSWORD\n', encoding='utf-8')
-            self.assertEqual(load_tvb_password(Path(directory)), 'LOCAL_TEST_PASSWORD')
-            self.service.password = load_tvb_password(Path(directory))
-        self.assertNotIn('LOCAL_TEST_PASSWORD', self.request('/', token=False)[1])
-        self.assertEqual(self.request('/api/state', token=False)[0], 403)
-        self.assertIn('LOCAL_TEST_PASSWORD', self.request('/api/state')[1])
 
     def test_full_demo_api_workflow(self):
         self.request('/api/import', {'text':ROW})

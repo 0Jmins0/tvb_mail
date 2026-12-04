@@ -118,7 +118,6 @@ function selectionSummary() {
 }
 
 function render() {
-  $('password').value = state.tvb_password || '';
   $('demo-banner').hidden = !state.demo;
   $('count-total').textContent = state.rows.length;
   $('count-loaded').textContent = `${state.rows.filter(r=>r.credential_loaded).length} 个已保存凭据`;

@@ -20,23 +20,12 @@ from core import (ACT_LABELS, FOLLOWUP_LABELS, LABELS, LOGIN_LABELS, MAIL_LABELS
                   Ledger, now, parse_accounts)
 
 ROOT = Path(__file__).resolve().parent
-
-
-def load_tvb_password(data_dir):
-    path = data_dir / 'tvb_password.txt'
-    try:
-        password = path.read_text(encoding='utf-8').strip()
-    except FileNotFoundError:
-        raise ValueError(f'请先在 {path} 写入统一 TVB 密码（仅一行）。') from None
-    if not password:
-        raise ValueError(f'{path} 为空；请写入统一 TVB 密码。')
-    return password
+TVB_PASSWORD = 'Chilam0827'
 
 
 class Service:
-    def __init__(self, ledger, demo=False, password=None):
+    def __init__(self, ledger, demo=False):
         self.ledger, self.demo = ledger, demo
-        self.password = password if password is not None else ('DEMO_ONLY' if demo else '')
         self.lock = threading.RLock()
         self.credentials = {a.email.lower(): a for a in ledger.load_accounts()}
         self.events = []
@@ -66,8 +55,7 @@ class Service:
                 row['activation_label'] = ACT_LABELS[row['activation_status']]
                 row['login_label'] = LOGIN_LABELS[row['login_status']]
                 row['followup_label'] = FOLLOWUP_LABELS[row['followup_status']]
-            return {'demo': self.demo, 'tvb_password': self.password,
-                    'running': self.running(), 'importing': self.importing,
+            return {'demo': self.demo, 'running': self.running(), 'importing': self.importing,
                     'mail_opening': self.mail_opening,
                     'operation': self.operation,
                     'paused': bool(self.engine and self.engine.control.pause.is_set()),
@@ -109,9 +97,7 @@ class Service:
         with self.lock:
             if self.running() or self.importing or self.mail_opening:
                 raise ValueError('已有任务运行中。')
-            password = self.password
-            if not password:
-                raise ValueError('请先配置统一 TVB 密码。')
+            password = TVB_PASSWORD
             if payload.get('authorized') is not True:
                 raise ValueError('请确认邮箱授权、成年及本批次服务条款。')
             mode = payload.get('mode', 'new')
@@ -174,7 +160,7 @@ class Service:
             runtime_factory = DemoRuntime if self.demo else lambda: BrowserRuntime(self.dashboard_url, self.cdp_endpoint)
             self.engine = Engine(self.ledger, self.event, runtime_factory)
             self.operation = 'check'
-            self.worker = threading.Thread(target=self.engine.check, args=(accounts, stage, self.password),
+            self.worker = threading.Thread(target=self.engine.check, args=(accounts, stage, TVB_PASSWORD),
                                            kwargs={'interval': .1 if self.demo else 1}, daemon=True)
             self.worker.start()
             stage_name = {'mail':'邮箱状态', 'registration':'注册', 'activation':'激活', 'login':'登录'}[stage]
@@ -434,15 +420,10 @@ def main():
     except BlockingIOError:
         print('该数据目录已有程序运行，请使用原窗口。')
         return 1
-    try:
-        password = 'DEMO_ONLY' if args.demo else load_tvb_password(data)
-    except ValueError as exc:
-        print(exc)
-        return 1
     ledger = Ledger(data / 'tasks.sqlite3')
     if not args.demo:
         ledger.seed_previous(ROOT / 'previous-results.csv')
-    service = Service(ledger, args.demo, password)
+    service = Service(ledger, args.demo)
     if args.demo:
         service.import_text('demo@example.com----DEMO_ONLY----00000000-0000-0000-0000-000000000001----DEMO_ONLY')
     server = Server(('127.0.0.1', args.port), service)
