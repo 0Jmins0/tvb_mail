@@ -414,7 +414,7 @@ class Service:
 
     def import_link(self, url):
         if not valid_delivery_link(url):
-            raise ValueError('请输入 91kami 的完整提货链接。')
+            raise ValueError('请输入 91kami 或 weiruan 的完整提货链接。')
         with self.lock:
             if self.running() or self.importing or self.mail_opening:
                 raise ValueError('请等待当前任务结束后再导入。')

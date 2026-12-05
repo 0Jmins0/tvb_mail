@@ -193,15 +193,50 @@ class CoreTests(unittest.TestCase):
     def test_delivery_link_allowlist(self):
         good = 'https://mai.91kami.com/tq/#/cpd/detail?token=' + 'a' * 32
         direct = 'https://mai.91kami.com/cpd/' + 'a' * 32 + '.aspx'
+        weiruan = 'https://weiruan.yyccx.me/a1b2c3d4'
         self.assertTrue(valid_delivery_link(good))
         self.assertTrue(valid_delivery_link(direct))
+        self.assertTrue(valid_delivery_link(weiruan))
+        self.assertEqual(delivery_page_url(weiruan), weiruan)
         self.assertEqual(delivery_page_url(direct), good.replace('/tq/#', '/tq/index.html#'))
         self.assertTrue(valid_delivery_link(good.replace('/tq/#', '/tq/index.html#')))
         for bad in (good.replace('https:', 'http:'), good.replace('mai.91kami.com', 'mai.91kami.com.evil.test'),
                     good.replace('/cpd/detail', '/cpd/other'), good + '&next=evil',
                     good.replace('token=', 'other='), direct + '?next=evil',
-                    direct.replace('mai.91kami.com', 'mai.91kami.com.evil.test')):
+                    direct.replace('mai.91kami.com', 'mai.91kami.com.evil.test'),
+                    weiruan.replace('https:', 'http:'), weiruan + '?next=evil',
+                    weiruan + '#data', weiruan + 'extra',
+                    weiruan.replace('weiruan.yyccx.me', 'weiruan.yyccx.me.evil.test')):
             self.assertFalse(valid_delivery_link(bad))
+
+    def test_weiruan_link_reads_embedded_rows_without_running_script(self):
+        class Response:
+            def __enter__(self):
+                return self
+            def __exit__(self, *_):
+                pass
+            def read(self, *_):
+                rows = [ROW, ROW.replace('person@example.com', 'other@example.com')]
+                return ('<html><script>var DATA = ' + json.dumps(rows)
+                        + '; throw new Error("not executed");</script></html>').encode()
+        url = 'https://weiruan.yyccx.me/a1b2c3d4'
+        with patch('link_import.urlopen', return_value=Response()) as open_url:
+            self.assertEqual(fetch_delivery_text(url).splitlines(),
+                             [ROW, ROW.replace('person@example.com', 'other@example.com')])
+            self.assertEqual(open_url.call_args.args[0].full_url, url)
+
+    def test_weiruan_link_rejects_invalid_embedded_data_without_leaking_it(self):
+        class Response:
+            def __enter__(self):
+                return self
+            def __exit__(self, *_):
+                pass
+            def read(self, *_):
+                return b'<script>var DATA = {"error":"PRIVATE_TOKEN"};</script>'
+        with patch('link_import.urlopen', return_value=Response()):
+            with self.assertRaisesRegex(ValueError, '无法读取') as raised:
+                fetch_delivery_text('https://weiruan.yyccx.me/a1b2c3d4')
+            self.assertNotIn('PRIVATE_TOKEN', str(raised.exception))
 
     def test_delivery_link_reads_account_rows_without_browser(self):
         class Response:
