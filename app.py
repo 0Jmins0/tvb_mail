@@ -26,6 +26,8 @@ from core import (ACT_LABELS, FOLLOWUP_LABELS, LABELS, LOGIN_LABELS, MAIL_LABELS
 ROOT = Path(__file__).resolve().parent
 TVB_PASSWORD = 'Chilam0827'
 CHECK_STAGES = ('mail', 'registration', 'activation', 'login')
+LINK_PAGE_SIZES = (200, 500, 1000)
+LINK_SESSION_TTL = 900
 ACTIVATION_WAIT_SECONDS = max(60, int(os.environ.get('TVB_ACTIVATION_WAIT_SECONDS', '1800')))
 ACTIVATION_RETRY_SECONDS = max(30, int(os.environ.get('TVB_ACTIVATION_RETRY_SECONDS', '300')))
 
@@ -62,6 +64,7 @@ class Service:
         self.mail_browser_profile = None
         self.operation = None
         self.importing = False
+        self.link_sessions = {}
         self.mail_opening = False
         self.human_sessions = HumanSessionManager()
         self.max_human_sessions = max(1, min(20, int(os.environ.get('TVB_MAX_HUMAN_SESSIONS', '4'))))
@@ -76,6 +79,8 @@ class Service:
     def close(self):
         self.jobs_stop.set()
         self.jobs_wake.set()
+        with self.lock:
+            self.link_sessions.clear()
         if self.background_engine:
             self.background_engine.control.stop.set()
         self.jobs_worker.join(timeout=10)
@@ -430,6 +435,70 @@ class Service:
                 return {'loaded': len(accounts), 'added': added, 'duplicates': duplicates}
         finally:
             with self.lock:
+                self.importing = False
+
+    def prepare_link_pages(self, url, page_size=500):
+        if not valid_delivery_link(url):
+            raise ValueError('请输入 91kami 或 weiruan 的完整提货链接。')
+        if type(page_size) is not int or page_size not in LINK_PAGE_SIZES:
+            raise ValueError('每页数量只能选 200、500 或 1000。')
+        with self.lock:
+            if self.running() or self.importing or self.mail_opening:
+                raise ValueError('请等待当前任务结束后再读取链接。')
+            self.importing = True
+        try:
+            text = fetch_delivery_text(url, self.cdp_endpoint, self.dashboard_url)
+            accounts, duplicates = parse_accounts(text)
+            pages = (len(accounts) + page_size - 1) // page_size
+            token = secrets.token_urlsafe(24)
+            with self.lock:
+                self._prune_link_sessions()
+                if len(self.link_sessions) >= 3:
+                    oldest = min(self.link_sessions, key=lambda key: self.link_sessions[key]['expires_at'])
+                    del self.link_sessions[oldest]
+                self.link_sessions[token] = {'accounts': accounts, 'duplicates': duplicates,
+                                             'page_size': page_size, 'pages': pages,
+                                             'imported': set(), 'expires_at': time.monotonic() + LINK_SESSION_TTL}
+            return {'token': token, 'total': len(accounts), 'duplicates': duplicates,
+                    'page_size': page_size, 'pages': pages, 'imported_pages': []}
+        finally:
+            with self.lock:
+                self.importing = False
+
+    def _prune_link_sessions(self):
+        expired = [token for token, session in self.link_sessions.items()
+                   if session['expires_at'] <= time.monotonic()]
+        for token in expired:
+            del self.link_sessions[token]
+
+    def import_link_page(self, token, page):
+        if not isinstance(token, str) or type(page) is not int:
+            raise ValueError('分页导入会话无效，请重新读取链接。')
+        with self.lock:
+            self._prune_link_sessions()
+            session = self.link_sessions.get(token)
+            if not session or not 1 <= page <= session['pages']:
+                raise ValueError('分页导入会话已失效，请重新读取链接。')
+            if self.running() or self.importing or self.mail_opening:
+                raise ValueError('请等待当前任务结束后再导入。')
+            start = (page - 1) * session['page_size']
+            accounts = session['accounts'][start:start + session['page_size']]
+            if page in session['imported']:
+                return {'page': page, 'pages': session['pages'], 'loaded': len(accounts),
+                        'added': 0, 'already_imported': True,
+                        'imported_pages': sorted(session['imported'])}
+            self.importing = True
+            try:
+                added = self.ledger.import_accounts(accounts)
+                for account in accounts:
+                    self.credentials[account.email.lower()] = account
+                session['imported'].add(page)
+                session['expires_at'] = time.monotonic() + LINK_SESSION_TTL
+                self.event('', 'imported', f'链接第 {page}/{session["pages"]} 页已保存 {len(accounts)} 个邮箱；新增 {added} 个任务。')
+                return {'page': page, 'pages': session['pages'], 'loaded': len(accounts),
+                        'added': added, 'already_imported': False,
+                        'imported_pages': sorted(session['imported'])}
+            finally:
                 self.importing = False
 
     def start(self, payload):
@@ -864,6 +933,10 @@ class Handler(BaseHTTPRequestHandler):
                 result = service.import_text(payload.get('text'))
             elif path == '/api/import-link':
                 result = service.import_link(payload.get('url'))
+            elif path == '/api/import-link/prepare':
+                result = service.prepare_link_pages(payload.get('url'), payload.get('page_size', 500))
+            elif path == '/api/import-link/page':
+                result = service.import_link_page(payload.get('token'), payload.get('page'))
             elif path == '/api/open-mail':
                 result = service.open_mail(payload.get('email'))
             elif path == '/api/resume-human':
@@ -910,6 +983,7 @@ class HumanAPIHandler(Handler):
                             '/api/human/claim', '/api/human/release', '/api/human/input',
                             '/api/human/manual/claim', '/api/human/manual/release',
                             '/api/human/manual/next', '/api/import', '/api/import-link',
+                            '/api/import-link/prepare', '/api/import-link/page',
                             '/api/start', '/api/check', '/api/action', '/api/operators'))
 
     def allowed(self, auth=False):

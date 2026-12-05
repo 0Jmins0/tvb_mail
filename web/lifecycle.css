@@ -13,6 +13,17 @@ th:nth-child(9) { width: 90px; }
 .column-check { display: block; margin-top: 5px; padding: 3px 5px; border: 1px solid #d9e2ea; background: #fff; color: #395069; font-size: 10px; white-space: nowrap; }
 .column-filter { display: block; width: 100%; margin-top: 5px; padding: 5px 4px; font-size: 10px; font-weight: 500; }
 .manual-activation { display: block; margin-top: 6px; padding: 4px 6px; font-size: 10px; white-space: nowrap; }
+.link-import-options { display: flex; align-items: end; gap: 8px; margin-top: 8px; }
+.link-import-options label { flex: 0 0 112px; color: var(--muted); font-size: 11px; }
+.link-import-options select { width: 100%; margin-top: 4px; }
+.link-import-options button { flex: 1; }
+.link-pages { margin-top: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 9px; }
+.link-page-head { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 8px; font-size: 11px; }
+.link-page-head span { color: var(--muted); }
+.link-pages .button-row { flex-wrap: wrap; gap: 5px; }
+.link-pages .button-row button { font-size: 10px; padding: 6px 8px; }
+.link-pages progress { width: 100%; height: 8px; margin-top: 10px; }
+.link-pages .help { margin: 6px 0 0; }
 .table-scroll { min-height: 680px; max-height: 900px; height: 900px; }
 .live-queue-card { padding-bottom: 16px; }
 .live-queue-group { margin-top: 13px; }

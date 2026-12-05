@@ -4,6 +4,7 @@ const publicDashboard = location.protocol === 'https:';
 if (location.hash) history.replaceState(null, '', location.pathname + location.search);
 let state = {rows: [], events: [], running: false, paused: false}, selected = new Set(), page = 1;
 let toastTimer, polling = false, logSignature = '', tableSignature = '', stopped = false;
+let linkSession = null, linkPage = 1, linkBusy = false;
 const PAGE_SIZE = 200;
 
 function toast(message) {
@@ -155,6 +156,7 @@ function render() {
   $('count-success').textContent = state.rows.filter(r=>['activated','verified'].includes(r.activation_status)).length;
   $('run-status').textContent = state.mail_opening ? '正在打开对应邮箱的收件箱' : state.importing ? '正在读取提货链接并保存邮箱' : state.running ? (state.paused ? '已暂停 · 点击继续恢复' : `${state.current_activity || '队列准备中'}${state.current ? ' · ' + state.current : ''}`) : `就绪 · 后台待执行 ${state.background_jobs?.queued || 0} 项 · 需核对 ${state.background_jobs?.review || 0} 项`;
   for (const id of ['start','activate','import','import-link','delivery-link','file','accounts','timeout','interval','authorized','clear']) $(id).disabled = state.running || state.importing || state.mail_opening;
+  renderLinkPages();
   for (const button of document.querySelectorAll('.column-check')) button.disabled = state.running || state.importing || state.mail_opening;
   for (const button of document.querySelectorAll('.open-mail')) button.disabled = publicDashboard || state.demo || state.running || state.importing || state.mail_opening || button.dataset.loaded !== 'true';
   const members = state.members || [];
@@ -326,18 +328,74 @@ $('import').addEventListener('click', async () => {
   }
   finally { $('import').disabled = state.running || state.importing || state.mail_opening; }
 });
+function renderLinkPages() {
+  const busy = linkBusy || state.running || state.importing || state.mail_opening;
+  $('link-pages').hidden = !linkSession;
+  $('import-link').disabled = busy;
+  $('link-page-size').disabled = busy;
+  if (!linkSession) return;
+  const {total, pages, page_size: size, imported} = linkSession;
+  const start = (linkPage - 1) * size + 1, end = Math.min(total, linkPage * size);
+  const saved = [...imported].reduce((sum, number) => sum + Math.min(size, total - (number - 1) * size), 0);
+  $('link-page-label').textContent = `第 ${linkPage} / ${pages} 页`;
+  $('link-page-range').textContent = `源记录 ${start}–${end}`;
+  $('link-prev').disabled = busy || linkPage === 1;
+  $('link-next').disabled = busy || linkPage === pages;
+  $('link-import-page').disabled = busy || imported.has(linkPage);
+  $('link-import-page').textContent = imported.has(linkPage) ? '本页已导入' : '导入本页';
+  $('link-import-all').disabled = busy || imported.size === pages;
+  $('link-progress').max = total;
+  $('link-progress').value = saved;
+  $('link-progress-label').textContent = `已保存 ${saved} / ${total} 个邮箱 · ${imported.size} / ${pages} 页`;
+}
+
+async function saveLinkPage(number) {
+  const result = await api('/api/import-link/page', {token:linkSession.token, page:number});
+  linkSession.imported = new Set(result.imported_pages);
+  if (!result.already_imported) linkSession.added += result.added;
+  renderLinkPages();
+  return result;
+}
+
 $('import-link').addEventListener('click', async () => {
   const url = $('delivery-link').value.trim();
   if (!url) return toast('请先粘贴提货链接。');
-  $('import-link').disabled = true;
-  $('import-result').textContent = '正在读取链接中的全部邮箱，请稍候……';
+  linkBusy = true; renderLinkPages();
+  $('import-result').textContent = '正在读取提货页，请稍候……';
   try {
-    const result = await api('/api/import-link', {url});
-    $('delivery-link').value = '';
-    $('import-result').textContent = `已从链接保存 ${result.loaded} 个邮箱，新增 ${result.added} 个任务，忽略 ${result.duplicates} 个重复项。`;
+    const result = await api('/api/import-link/prepare', {url, page_size:Number($('link-page-size').value)});
+    linkSession = {...result, imported:new Set(result.imported_pages), added:0};
+    linkPage = 1;
+    $('import-result').textContent = `读取完成：${result.total} 个邮箱，共 ${result.pages} 页；源数据重复 ${result.duplicates} 行。请选择导入本页或全部。`;
+  } catch (error) { toast(error.message); }
+  finally { linkBusy = false; await poll(); renderLinkPages(); }
+});
+$('link-prev').addEventListener('click', () => {linkPage--; renderLinkPages();});
+$('link-next').addEventListener('click', () => {linkPage++; renderLinkPages();});
+$('link-import-page').addEventListener('click', async () => {
+  if (!linkSession || linkBusy) return;
+  linkBusy = true; renderLinkPages();
+  try {
+    const result = await saveLinkPage(linkPage);
+    $('import-result').textContent = `第 ${linkPage} 页已保存 ${result.loaded} 个邮箱，新增 ${result.added} 个任务。`;
     page = 1; await poll();
-  } catch (error) { $('import-result').textContent = ''; toast(error.message); }
-  finally { $('import-link').disabled = state.running || state.importing || state.mail_opening; }
+  } catch (error) { toast(error.message); }
+  finally { linkBusy = false; renderLinkPages(); }
+});
+$('link-import-all').addEventListener('click', async () => {
+  if (!linkSession || linkBusy) return;
+  linkBusy = true; renderLinkPages();
+  try {
+    for (let number = 1; number <= linkSession.pages; number++) {
+      if (linkSession.imported.has(number)) continue;
+      await saveLinkPage(number);
+      $('import-result').textContent = `正在导入第 ${number} / ${linkSession.pages} 页，已保存 ${linkSession.imported.size} 页，新增 ${linkSession.added} 个任务。`;
+    }
+    $('delivery-link').value = '';
+    $('import-result').textContent = `已完成 ${linkSession.pages} 页，共 ${linkSession.total} 个邮箱，新增 ${linkSession.added} 个任务。`;
+    page = 1; await poll();
+  } catch (error) { toast(error.message); }
+  finally { linkBusy = false; renderLinkPages(); }
 });
 
 async function start(mode) {

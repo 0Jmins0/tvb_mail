@@ -414,6 +414,40 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(self.request('/api/import-link', {'url':url})[0], 400)
             self.assertFalse(self.service.importing)
 
+    def test_delivery_link_pages_fetch_once_and_import_selected_pages(self):
+        url = 'https://weiruan.yyccx.me/a1b2c3d4'
+        text = '\n'.join(ROW.replace('test@example.com', f'user{i}@example.com')
+                         for i in range(501))
+        with patch('app.fetch_delivery_text', return_value=text) as fetch:
+            status, body, _ = self.request('/api/import-link/prepare',
+                                           {'url':url, 'page_size':500})
+            self.assertEqual(status, 200)
+            preview = json.loads(body)
+            self.assertEqual((preview['total'], preview['pages'], preview['page_size']),
+                             (501, 2, 500))
+            self.assertEqual(len(self.ledger.rows()), 0)
+            fetch.assert_called_once()
+            token = preview['token']
+            status, body, _ = self.request('/api/import-link/page', {'token':token, 'page':2})
+            self.assertEqual(status, 200)
+            self.assertEqual((json.loads(body)['loaded'], json.loads(body)['added']), (1, 1))
+            self.assertEqual(len(self.ledger.rows()), 1)
+            status, body, _ = self.request('/api/import-link/page', {'token':token, 'page':2})
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(body)['already_imported'])
+            self.assertEqual(len(self.ledger.rows()), 1)
+            status, body, _ = self.request('/api/import-link/page', {'token':token, 'page':1})
+            self.assertEqual(status, 200)
+            self.assertEqual((json.loads(body)['loaded'], json.loads(body)['added']), (500, 500))
+            self.assertEqual(len(self.ledger.rows()), 501)
+            fetch.assert_called_once()
+            self.assertNotIn(url, self.request('/api/state')[1])
+            self.assertEqual(self.request('/api/import-link/page', {'token':token, 'page':3})[0], 400)
+            self.assertEqual(self.request('/api/import-link/prepare',
+                                          {'url':url, 'page_size':0})[0], 400)
+            self.service.link_sessions[token]['expires_at'] = time.monotonic() - 1
+            self.assertEqual(self.request('/api/import-link/page', {'token':token, 'page':1})[0], 400)
+
     def test_open_saved_mailbox_uses_selected_account(self):
         self.request('/api/import', {'text':ROW})
         self.service.demo = False
