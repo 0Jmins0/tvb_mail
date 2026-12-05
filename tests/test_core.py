@@ -71,7 +71,7 @@ class CoreTests(unittest.TestCase):
             row = ledger.get(account.email)
             self.assertEqual((row['status'], row['activation_status'], row['verified_by'],
                               row['followup_status']), ('success', 'activated', 'user', 'todo'))
-            self.assertEqual(ledger.job_counts().get('queued', 0), 0)
+            self.assertEqual([job['kind'] for job in ledger.queue_snapshot()['waiting']], ['login'])
             self.assertEqual(ledger.confirm_manual_activation([account.email]), 0)
             ledger.close()
 
@@ -118,7 +118,7 @@ class CoreTests(unittest.TestCase):
             self.assertEqual((row['status'], row['registration_status'], row['activation_status'],
                               row['followup_status'], row['login_status'], row['verified_by']),
                              ('success', 'confirmed', 'activated', 'todo', 'review', 'user'))
-            self.assertEqual(ledger.job_counts().get('queued', 0), 0)
+            self.assertEqual([job['kind'] for job in ledger.queue_snapshot()['waiting']], ['login'])
             ledger.close()
 
     def test_confirmed_activation_repairs_overall_status_without_changing_source(self):
@@ -451,9 +451,9 @@ class CoreTests(unittest.TestCase):
             for account, kind in zip(accounts, ('login', 'activation', 'registration', 'mail')):
                 ledger.enqueue_job(account.email, kind)
             self.assertEqual([item['kind'] for item in ledger.queue_snapshot()['waiting']],
-                             ['mail', 'registration', 'activation', 'login'])
+                             ['mail', 'registration', 'login', 'activation'])
             self.assertEqual([ledger.pop_job()['kind'] for _ in accounts],
-                             ['mail', 'registration', 'activation', 'login'])
+                             ['mail', 'registration', 'login', 'activation'])
             ledger.close()
 
     def test_new_activation_does_not_jump_ahead_of_older_due_activation(self):
@@ -469,6 +469,51 @@ class CoreTests(unittest.TestCase):
             claim = ledger.claim_next_human('alice', mode='manual')
             ledger.complete_manual_human('alice', claim['claim_id'])
             self.assertEqual(ledger.pop_job()['email'], accounts[0].email)
+            ledger.close()
+
+    def test_rebuild_activation_queue_orders_existing_before_new_completions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Ledger(Path(directory)/'tasks.db')
+            accounts, _ = parse_accounts('\n'.join(
+                ROW.replace('person@', f'person{i}@') for i in range(5)))
+            ledger.import_accounts(accounts)
+            with ledger.db:
+                for index, account in enumerate(accounts[:4]):
+                    ledger.db.execute('''UPDATE tasks SET mail_status='usable',
+                        registration_status=?,activation_status=?,status=? WHERE email=?''',
+                        ('existing' if index == 3 else 'confirmed',
+                         'activated' if index == 2 else 'review',
+                         'success' if index == 2 else 'review', account.email))
+            self.assertEqual(ledger.rebuild_activation_queue(), {'activation': 3, 'login': 1})
+            waiting = ledger.queue_snapshot()['waiting']
+            self.assertEqual([item['number'] for item in waiting], [1, 3, 2, 4])
+            self.assertEqual([item['kind'] for item in waiting],
+                             ['activation', 'login', 'activation', 'activation'])
+            ledger.set(accounts[4].email, 'human')
+            claim = ledger.claim_next_human('alice', mode='manual')
+            ledger.complete_manual_human('alice', claim['claim_id'])
+            self.assertEqual([item['number'] for item in ledger.queue_snapshot()['waiting']],
+                             [1, 3, 2, 4, 5])
+            ledger.close()
+
+    def test_login_followup_is_next_and_survives_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'tasks.db'
+            ledger = Ledger(path)
+            accounts, _ = parse_accounts('\n'.join(
+                ROW.replace('person@', f'person{i}@') for i in range(2)))
+            ledger.import_accounts(accounts)
+            for account in accounts:
+                ledger.enqueue_job(account.email, 'activation')
+            first = ledger.pop_job()
+            self.assertEqual(first['email'], accounts[0].email)
+            ledger.enqueue_login_followup(accounts[0].email)
+            ledger.finish_job(first['id'])
+            self.assertEqual([item['kind'] for item in ledger.queue_snapshot()['waiting']],
+                             ['login', 'activation'])
+            ledger.close()
+            ledger = Ledger(path)
+            self.assertEqual(ledger.pop_job()['kind'], 'login')
             ledger.close()
 
     def test_one_queue_assigns_distinct_intake_jobs_before_activation(self):

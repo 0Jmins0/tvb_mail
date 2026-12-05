@@ -194,10 +194,13 @@ class Ledger:
             self.db.execute('ALTER TABLE jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 2')
         self.db.execute("""UPDATE jobs SET priority=CASE kind
             WHEN 'intake' THEN 0 WHEN 'mail' THEN 1 WHEN 'registration' THEN 2
-            WHEN 'activation' THEN 3 ELSE 4 END
+            WHEN 'activation' THEN 3 WHEN 'login' THEN CASE WHEN priority=2 THEN 2 ELSE 3 END
+            ELSE 4 END
             WHERE priority!=CASE kind WHEN 'intake' THEN 0 WHEN 'mail' THEN 1
-                WHEN 'registration' THEN 2 WHEN 'activation' THEN 3 ELSE 4 END""")
+                WHEN 'registration' THEN 2 WHEN 'activation' THEN 3
+                WHEN 'login' THEN CASE WHEN priority=2 THEN 2 ELSE 3 END ELSE 4 END""")
         self.db.execute('CREATE INDEX IF NOT EXISTS idx_jobs_dispatch ON jobs(state,priority,run_after,id)')
+        self.db.execute('CREATE INDEX IF NOT EXISTS idx_jobs_activation_tail ON jobs(kind,state,run_after)')
         columns = {row['name'] for row in self.db.execute('PRAGMA table_info(tasks)')}
         migrations = {
             'mail_status': "TEXT NOT NULL DEFAULT 'unknown'",
@@ -422,6 +425,11 @@ class Ledger:
                     (completed_at, stamp, row['email']))
                 self.db.execute("UPDATE jobs SET state='done' WHERE email=? AND kind='activation' AND state IN ('queued','review')",
                                 (row['email'],))
+                self.db.execute("""INSERT INTO jobs(email,kind,state,run_after,priority)
+                    VALUES(?,'login','queued',?,2)
+                    ON CONFLICT(email,kind) DO UPDATE SET state='queued',run_after=excluded.run_after,
+                        priority=2,attempts=0 WHERE jobs.state!='running'""",
+                    (row['email'], time.time() - 1))
                 count += 1
             return count
 
@@ -624,7 +632,7 @@ class Ledger:
                 VALUES(?,'activation','queued',?,3)
                 ON CONFLICT(email,kind) DO UPDATE SET state='queued',run_after=excluded.run_after,
                     priority=excluded.priority''',
-                (email, time.time()))
+                (email, self._activation_tail_locked()))
             self.db.execute('DELETE FROM human_claims WHERE claim_id=?', (claim_id,))
             return email
 
@@ -654,22 +662,73 @@ class Ledger:
                 VALUES(?,'activation','queued',?,3)
                 ON CONFLICT(email,kind) DO UPDATE SET state='queued',run_after=excluded.run_after,
                     priority=excluded.priority''',
-                (email, time.time()))
+                (email, self._activation_tail_locked()))
             self.db.execute('INSERT INTO manual_completions(claim_id,email,owner,completed_at) VALUES(?,?,?,?)',
                             (claim_id, email, owner, stamp))
             self.db.execute('DELETE FROM human_claims WHERE claim_id=?', (claim_id,))
             return {'email': email, 'already_completed': False}
 
+    def _activation_tail_locked(self):
+        tail = self.db.execute("""SELECT MAX(run_after) FROM jobs
+            WHERE kind='activation' AND state='queued'""").fetchone()[0]
+        return max(time.time(), tail or 0) + .00001
+
+    def rebuild_activation_queue(self):
+        """Queue registered accounts in task-number order with prior login checks interleaved."""
+        with self.lock, self.db:
+            rows = self.db.execute("""SELECT email FROM tasks
+                WHERE registration_status IN ('confirmed','existing')
+                  AND activation_status NOT IN ('activated','verified')
+                  AND mail_status='usable'
+                ORDER BY rowid""").fetchall()
+            stamp = time.time()
+            self.db.executemany("""INSERT INTO jobs(email,kind,state,run_after,priority)
+                VALUES(?,'activation','queued',?,3)
+                ON CONFLICT(email,kind) DO UPDATE SET state='queued',run_after=excluded.run_after,
+                    priority=3,attempts=0 WHERE jobs.state!='running'""",
+                ((row['email'], stamp + index * .00001) for index, row in enumerate(rows)))
+            login_rows = self.db.execute("""SELECT email FROM tasks
+                WHERE registration_status='confirmed'
+                  AND activation_status IN ('activated','verified')
+                  AND login_status!='success' AND mail_status='usable'
+                ORDER BY rowid""").fetchall()
+            spread = len(rows) / (len(login_rows) + 1) if rows else 1
+            self.db.executemany("""INSERT INTO jobs(email,kind,state,run_after,priority)
+                VALUES(?,'login','queued',?,3)
+                ON CONFLICT(email,kind) DO UPDATE SET state='queued',
+                    run_after=CASE WHEN jobs.priority=2 THEN jobs.run_after ELSE excluded.run_after END,
+                    priority=CASE WHEN jobs.priority=2 THEN 2 ELSE 3 END,attempts=0
+                WHERE jobs.state!='running'""",
+                ((row['email'], stamp + (index * spread + .5) * .00001)
+                 for index, row in enumerate(login_rows)))
+            self.db.execute("""UPDATE tasks SET status='awaiting_email',
+                activation_status='awaiting_email',updated_at=?
+                WHERE registration_status IN ('confirmed','existing')
+                  AND activation_status IN ('not_started','review','failed')
+                  AND mail_status='usable'""", (now(),))
+            return {'activation': len(rows), 'login': len(login_rows)}
+
     def enqueue_job(self, email, kind, delay=0):
         if kind not in ('activation', 'mail', 'registration', 'login'):
             raise ValueError('未知后台任务。')
         with self.lock, self.db:
-            priority = {'mail':1, 'registration':2, 'activation':3, 'login':4}[kind]
+            priority = {'mail':1, 'registration':2, 'activation':3, 'login':3}[kind]
+            run_after = (max(self._activation_tail_locked(), time.time() + delay)
+                         if kind == 'activation' else time.time() + delay)
             self.db.execute('''INSERT INTO jobs(email,kind,state,run_after,priority) VALUES(?,?,'queued',?,?)
                 ON CONFLICT(email,kind) DO UPDATE SET state='queued',run_after=excluded.run_after,
                     priority=excluded.priority,attempts=0
                 WHERE jobs.state IN ('done','review','queued')''',
-                (email, kind, time.time()+delay, priority))
+                (email, kind, run_after, priority))
+
+    def enqueue_login_followup(self, email):
+        """Place a confirmed activation's login check before the next activation."""
+        with self.lock, self.db:
+            self.db.execute("""INSERT INTO jobs(email,kind,state,run_after,priority)
+                VALUES(?,'login','queued',?,2)
+                ON CONFLICT(email,kind) DO UPDATE SET state='queued',run_after=excluded.run_after,
+                    priority=2,attempts=0 WHERE jobs.state!='running'""",
+                (email, time.time()))
 
     def enqueue_intake_batch(self, emails):
         stamp = time.time()

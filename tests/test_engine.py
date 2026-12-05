@@ -46,16 +46,25 @@ class FakeTask:
             on_open()
         return self.runtime.activation_confirmed
 
+    def check_login(self, password, on_step=None):
+        self.runtime.logins += 1
+        if self.runtime.login_issue:
+            raise self.runtime.login_issue
+        return self.runtime.login_confirmed
+
 
 class FakeRuntime:
     def __init__(self):
         self.captcha = threading.Event()
         self.captcha.set()
         self.submissions = self.activations = self.closed = 0
+        self.logins = 0
         self.wait_calls = []
         self.issue = None
         self.history = self.submission_error = self.mail_error = False
         self.activation_confirmed = True
+        self.login_confirmed = True
+        self.login_issue = None
 
     def __enter__(self):
         return self
@@ -270,10 +279,49 @@ class EngineTests(unittest.TestCase):
         self.engine.check([self.accounts[0]], 'activation', 'Example123', interval=0)
         row = self.ledger.get(email)
         self.assertEqual(row['activation_status'], 'activated')
+        self.assertEqual(row['login_status'], 'unknown')
         self.assertEqual(self.runtime.activations, 1)
+        self.assertEqual(self.runtime.logins, 0)
+        self.assertEqual([item['kind'] for item in self.ledger.queue_snapshot()['waiting']], ['login'])
         self.assertEqual(row['followup_status'], 'todo')
         self.assertTrue(any(event[1] == 'activation_link_found' for event in self.events))
         self.assertTrue(any(event[1] == 'activation_verifying' for event in self.events))
+
+    def test_activation_login_failure_keeps_activation_confirmed(self):
+        email = self.accounts[0].email
+        with self.ledger.lock, self.ledger.db:
+            self.ledger.db.execute('''UPDATE tasks SET status='awaiting_email',mail_status='usable',
+                registration_status='confirmed',activation_status='awaiting_email',submitted_at=?
+                WHERE email=?''', (now(), email))
+        self.runtime.login_issue = TaskIssue('TVB 拒绝登录密码；未自动重试。')
+        self.engine.check([self.accounts[0]], 'activation', 'Example123', interval=0)
+        self.engine.check([self.accounts[0]], 'login', 'Example123', interval=0)
+        row = self.ledger.get(email)
+        self.assertEqual((row['status'], row['activation_status'], row['login_status']),
+                         ('success', 'activated', 'failed'))
+
+    def test_existing_activation_checks_login_without_reopening_mail(self):
+        email = self.accounts[0].email
+        with self.ledger.lock, self.ledger.db:
+            self.ledger.db.execute('''UPDATE tasks SET status='success',mail_status='usable',
+                registration_status='confirmed',activation_status='activated'
+                WHERE email=?''', (email,))
+        self.runtime.issue = TaskIssue('Mail should not open')
+        self.engine.check([self.accounts[0]], 'activation', 'Example123', interval=0)
+        self.assertEqual([item['kind'] for item in self.ledger.queue_snapshot()['waiting']], ['login'])
+        self.assertEqual(self.runtime.logins, 0)
+        self.engine.check([self.accounts[0]], 'login', 'Example123', interval=0)
+        self.assertEqual(self.ledger.get(email)['login_status'], 'success')
+        self.assertEqual(self.runtime.logins, 1)
+
+    def test_discovered_existing_registration_queues_activation(self):
+        email = self.accounts[0].email
+        self.runtime.history = True
+        self.engine.check([self.accounts[0]], 'registration', 'Example123', interval=0)
+        row = self.ledger.get(email)
+        self.assertEqual((row['registration_status'], row['activation_status']),
+                         ('existing', 'awaiting_email'))
+        self.assertEqual(self.ledger.queue_snapshot()['waiting'][0]['kind'], 'activation')
 
     def test_resume_activation_without_registration(self):
         self.runtime.mail_error = True

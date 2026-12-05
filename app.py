@@ -36,9 +36,11 @@ INTAKE_RETRY_SECONDS = max(5, int(os.environ.get('TVB_INTAKE_RETRY_SECONDS', '5'
 def prerequisite_error(row, stage):
     if stage != 'mail' and row['mail_status'] != 'usable':
         return '邮箱检查尚未确认可用。'
-    if stage in ('activation', 'login') and row['registration_status'] != 'confirmed':
+    if stage == 'activation' and row['registration_status'] not in ('confirmed', 'existing'):
         return '注册尚未确认完成。'
-    if stage == 'activation' and not row['submitted_at']:
+    if stage == 'login' and row['registration_status'] != 'confirmed':
+        return '注册尚未确认完成。'
+    if stage == 'activation' and not row['submitted_at'] and row['registration_status'] != 'existing':
         return '缺少注册提交时间。'
     if stage == 'login' and row['activation_status'] not in ('activated', 'verified'):
         return '激活尚未确认完成。'
@@ -135,16 +137,10 @@ class Service:
                         intake_only = self.intake_active
                     job = self.ledger.pop_job(intake_only=intake_only)
                     if job:
-                        if job['kind'] == 'login' and runtime is not None:
-                            runtime.__exit__(None, None, None)
-                            runtime = None
-                        if job['kind'] == 'login':
-                            factory = DemoRuntime if self.demo else lambda: BrowserRuntime(headless=False)
-                        else:
-                            if runtime is None:
-                                runtime = (DemoRuntime() if self.demo else BrowserRuntime(headless=True))
-                                runtime.__enter__()
-                            factory = lambda current=runtime: nullcontext(current)
+                        if runtime is None:
+                            runtime = (DemoRuntime() if self.demo else BrowserRuntime(headless=True))
+                            runtime.__enter__()
+                        factory = lambda current=runtime: nullcontext(current)
                         if self.run_job(job, factory) and runtime is not None:
                             runtime.__exit__(None, None, None)
                             runtime = None
@@ -460,6 +456,7 @@ class Service:
                     'current_activity': activity,
                     'background_jobs': self.ledger.job_counts(),
                     'background_paused': self.jobs_pause.is_set(),
+                    'rebuild_activation_supported': True,
                     'queue': self.queue_snapshot(),
                     'members': self.ledger.operator_stats(),
                     'rows': rows, 'events': list(self.events)}
@@ -605,7 +602,7 @@ class Service:
                 if mode == 'new':
                     eligible = not row['submitted_at'] and row['status'] in ('queued', 'failed', 'stopped')
                 else:
-                    eligible = (bool(row['submitted_at']) and row['status'] in ('awaiting_email', 'review')
+                    eligible = (row['activation_status'] not in ('activated', 'verified')
                                 and not prerequisite_error(row, 'activation'))
                 if eligible:
                     if key in self.credentials:
@@ -759,8 +756,18 @@ class Service:
                         isinstance(email, str) and email.lower() == self.engine.current.lower() for email in emails):
                     raise ValueError('该账号正在批量处理中，请稍后再确认。')
                 count = self.ledger.confirm_manual_activation(emails)
+                if count:
+                    self.jobs_wake.set()
                 self.event('', 'activation_confirmed', f'用户确认 {count} 个账号已手动激活。')
                 return {'count': count}
+            if action == 'rebuild_activation_queue':
+                if not self.jobs_pause.is_set() or self.background_engines:
+                    raise ValueError('请先暂停后台队列，等待当前检查完成。')
+                counts = self.ledger.rebuild_activation_queue()
+                self.event('', 'background_queue',
+                           f'已按邮箱编号重建 {counts["activation"]} 个待激活任务，'
+                           f'穿插 {counts["login"]} 个既有账号的登录检查。')
+                return counts
             if action in ('pause_background', 'resume_background'):
                 if action == 'pause_background':
                     self.jobs_pause.set()

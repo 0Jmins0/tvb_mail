@@ -421,6 +421,14 @@ class Engine:
                             value, note = ('success', '登录后进入 TVB 成功页、主站，或页面显示匹配邮箱及登出控件。') if confirmed else (
                                 'review', '登录页面未能明确确认结果，请人工核对。')
                             self.ledger.progress(account.email, login=value)
+                        elif stage == 'activation' and self.ledger.get(account.email)['activation_status'] in ('activated', 'verified'):
+                            self.ledger.ensure_activated_status(account.email)
+                            row = self.ledger.get(account.email)
+                            if row['login_status'] == 'success':
+                                note = '此前已确认激活及登录。'
+                            else:
+                                self.ledger.enqueue_login_followup(account.email)
+                                note = '此前已确认激活；登录检查已加入后台队列。'
                         else:
                             stage_action = {
                                 'mail': '正在导入邮箱并检查收件箱及垃圾箱。',
@@ -438,6 +446,11 @@ class Engine:
                                          'existing' if has_history else
                                          'submitted' if row['submitted_at'] else 'review')
                                 self.ledger.progress(account.email, registration=value)
+                                if value in ('confirmed', 'existing') and row['activation_status'] not in ('activated', 'verified'):
+                                    if row['activation_status'] in ('not_started', 'review', 'failed'):
+                                        self.ledger.progress(account.email, activation='awaiting_email')
+                                    self.ledger.set(account.email, 'awaiting_email')
+                                    self.ledger.enqueue_job(account.email, 'activation')
                                 note = ('此前已确认注册提交。' if value == 'confirmed' else
                                         '已有本工具提交记录；尚未确认 TVB 是否接受。' if row['submitted_at'] else
                                         '发现 TVB 注册确认邮件。' if has_history else
@@ -447,7 +460,7 @@ class Engine:
                                 if row['activation_status'] in ('activated', 'verified'):
                                     self.ledger.ensure_activated_status(account.email)
                                     note = '此前已确认激活，未重复打开链接。'
-                                elif not row['submitted_at']:
+                                elif not row['submitted_at'] and row['registration_status'] != 'existing':
                                     self.ledger.progress(account.email, activation='review')
                                     note = '缺少精确提交时间，无法安全匹配激活邮件。'
                                 else:
@@ -463,10 +476,12 @@ class Engine:
 
                                     if task.activate(link, on_open=opened):
                                         self.ledger.progress(account.email, activation='activated')
+                                        self.ledger.ensure_activated_status(account.email)
                                         self.ledger.set_followup([account.email], 'todo', '')
                                         self.ledger.set(account.email, 'success',
-                                                        '激活页面显示成功；未执行登录。', verified_by='browser')
-                                        note = '激活页面显示成功。'
+                                                        '激活页面显示成功。', verified_by='browser')
+                                        self.ledger.enqueue_login_followup(account.email)
+                                        note = '激活页面显示成功；登录检查已加入后台队列。'
                                     else:
                                         note = '激活页面未明确显示成功，后台稍后复查；也可人工核对。'
                         self.ledger.note(account.email, note)
@@ -702,10 +717,11 @@ class Engine:
                         confirmed = task.activate(link, on_open=opened)
                         if confirmed:
                             source = getattr(runtime, 'verification_source', 'browser')
-                            note = '演示模拟完成，不代表真实注册成功。' if source == 'demo' else '激活页面显示成功；未执行登录。'
+                            note = '演示模拟完成，不代表真实注册成功。' if source == 'demo' else '激活页面显示成功；登录检查已加入后台队列。'
                             self.ledger.progress(account.email, activation='activated')
                             self.ledger.set_followup([account.email], 'todo', '')
                             self.update(account.email, 'success', note, verified_by=source)
+                            self.ledger.enqueue_login_followup(account.email)
                         else:
                             self.ledger.progress(account.email, activation='review')
                             self.update(account.email, 'review', '已打开激活链接，页面未明确显示成功；请核对激活结果。')

@@ -50,7 +50,7 @@ function filteredRows() {
     const matches = filter === 'all'
       || (filter === 'register' && !r.submitted_at && !['confirmed','existing'].includes(r.registration_status)
           && !['blocked','unusable'].includes(r.mail_status))
-      || (filter === 'activation' && !!r.submitted_at && r.registration_status === 'confirmed'
+      || (filter === 'activation' && ['confirmed','existing'].includes(r.registration_status)
           && !['activated','verified'].includes(r.activation_status))
       || (filter === 'vote' && r.followup_status === 'todo');
     return matches && columns.every(([column, value]) => String(r[column]) === value)
@@ -154,8 +154,11 @@ function render() {
   $('count-mail').textContent = state.rows.filter(r=>r.mail_status==='usable').length;
   $('count-registered').textContent = state.rows.filter(r=>['confirmed','existing'].includes(r.registration_status)).length;
   $('count-success').textContent = state.rows.filter(r=>['activated','verified'].includes(r.activation_status)).length;
+  $('count-login').textContent = state.rows.filter(r=>r.login_status === 'success').length;
   $('run-status').textContent = state.mail_opening ? '正在打开对应邮箱的收件箱' : state.importing ? '正在读取提货链接并保存邮箱' : state.running ? (state.paused ? '已暂停 · 点击继续恢复' : `${state.current_activity || '队列准备中'}${state.current ? ' · ' + state.current : ''}`) : `${state.background_paused ? '后台队列已暂停' : '就绪'} · 后台待执行 ${state.background_jobs?.queued || 0} 项 · 需核对 ${state.background_jobs?.review || 0} 项`;
   for (const id of ['start','activate','import','import-link','delivery-link','file','accounts','timeout','authorized','clear']) $(id).disabled = state.running || state.importing || state.mail_opening;
+  $('rebuild-activation').hidden = !state.rebuild_activation_supported;
+  $('rebuild-activation').disabled = !state.background_paused || state.running || state.importing || state.mail_opening;
   renderLinkPages();
   for (const button of document.querySelectorAll('.column-check')) button.disabled = state.running || state.importing || state.mail_opening;
   for (const button of document.querySelectorAll('.open-mail')) button.disabled = publicDashboard || state.demo || state.running || state.importing || state.mail_opening || button.dataset.loaded !== 'true';
@@ -410,6 +413,13 @@ async function start(mode) {
 }
 $('start').addEventListener('click', () => start('new'));
 $('activate').addEventListener('click', () => start('activation'));
+$('rebuild-activation').addEventListener('click', async () => {
+  try {
+    const result = await api('/api/action', {action:'rebuild_activation_queue'});
+    toast(`已重排 ${result.activation} 个待激活任务，穿插 ${result.login} 个登录检查。`);
+    await poll();
+  } catch (error) { toast(error.message); }
+});
 async function checkStage(stage) {
   if (!selected.size) return toast('请先勾选要检查的邮箱。');
   try {
