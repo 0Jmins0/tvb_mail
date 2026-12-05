@@ -76,6 +76,9 @@ class Service:
         self.background_engines = {}
         self.background_engine = None
         self.jobs_stop = threading.Event()
+        self.jobs_pause = threading.Event()
+        if os.environ.get('TVB_JOBS_PAUSED') == '1':
+            self.jobs_pause.set()
         self.jobs_wake = threading.Event()
         self.jobs_workers = [threading.Thread(target=self.job_loop, daemon=True, name=f'tvb-job-{i+1}')
                              for i in range(2)]
@@ -115,6 +118,10 @@ class Service:
         while not self.jobs_stop.is_set():
             job = None
             try:
+                if self.jobs_pause.is_set():
+                    self.jobs_wake.wait(.5)
+                    self.jobs_wake.clear()
+                    continue
                 with self.lock:
                     intake_paused = self.intake_active and self.intake_control.pause.is_set()
                 if intake_paused:
@@ -452,6 +459,7 @@ class Service:
                     'current': active.current if active else None,
                     'current_activity': activity,
                     'background_jobs': self.ledger.job_counts(),
+                    'background_paused': self.jobs_pause.is_set(),
                     'queue': self.queue_snapshot(),
                     'members': self.ledger.operator_stats(),
                     'rows': rows, 'events': list(self.events)}
@@ -753,6 +761,15 @@ class Service:
                 count = self.ledger.confirm_manual_activation(emails)
                 self.event('', 'activation_confirmed', f'用户确认 {count} 个账号已手动激活。')
                 return {'count': count}
+            if action in ('pause_background', 'resume_background'):
+                if action == 'pause_background':
+                    self.jobs_pause.set()
+                else:
+                    self.jobs_pause.clear()
+                    self.jobs_wake.set()
+                self.event('', 'background_queue',
+                           '后台任务队列已暂停。' if self.jobs_pause.is_set() else '后台任务队列已继续。')
+                return {'paused': self.jobs_pause.is_set()}
             if not self.running():
                 raise ValueError('没有正在运行的任务。')
             control = self.engine.control if self.worker_active and self.engine else None

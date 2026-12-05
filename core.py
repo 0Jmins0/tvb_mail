@@ -252,11 +252,12 @@ class Ledger:
                 (old_opened_note, now(),
                  '等待激活邮件超时；保留注册提交记录，请核对邮件或 TVB 页面。',
                  old_opened_note, '验证邮件已超过 72 小时，请在 TVB 页面人工处理。'))
-            self.db.execute("""INSERT INTO jobs(email,kind,state,run_after)
-                SELECT email,'activation','queued',? FROM tasks
+            self.db.execute("""INSERT INTO jobs(email,kind,state,run_after,priority)
+                SELECT email,'activation','queued',?,3 FROM tasks
                 WHERE status='awaiting_email' AND registration_status='confirmed'
                   AND activation_status IN ('awaiting_email','link_found','link_opened') AND submitted_at IS NOT NULL
-                ON CONFLICT(email,kind) DO UPDATE SET state='queued',run_after=excluded.run_after
+                ON CONFLICT(email,kind) DO UPDATE SET state='queued',run_after=excluded.run_after,
+                    priority=excluded.priority
                 WHERE jobs.state IN ('done','review')""",
                 (time.time(),))
 
@@ -619,8 +620,10 @@ class Ledger:
                 WHERE email=? AND status='submitting' AND submitted_at IS NOT NULL''', (now(), email))
             if updated.rowcount != 1:
                 raise ValueError('注册提交状态不匹配。')
-            self.db.execute('''INSERT INTO jobs(email,kind,state,run_after) VALUES(?,'activation','queued',?)
-                ON CONFLICT(email,kind) DO UPDATE SET state='queued',run_after=excluded.run_after''',
+            self.db.execute('''INSERT INTO jobs(email,kind,state,run_after,priority)
+                VALUES(?,'activation','queued',?,3)
+                ON CONFLICT(email,kind) DO UPDATE SET state='queued',run_after=excluded.run_after,
+                    priority=excluded.priority''',
                 (email, time.time()))
             self.db.execute('DELETE FROM human_claims WHERE claim_id=?', (claim_id,))
             return email
@@ -647,8 +650,10 @@ class Ledger:
                  stamp, stamp, email))
             if updated.rowcount != 1:
                 raise ValueError('此账号已有提交记录，未重复注册。')
-            self.db.execute('''INSERT INTO jobs(email,kind,state,run_after) VALUES(?,'activation','queued',?)
-                ON CONFLICT(email,kind) DO UPDATE SET state='queued',run_after=excluded.run_after''',
+            self.db.execute('''INSERT INTO jobs(email,kind,state,run_after,priority)
+                VALUES(?,'activation','queued',?,3)
+                ON CONFLICT(email,kind) DO UPDATE SET state='queued',run_after=excluded.run_after,
+                    priority=excluded.priority''',
                 (email, time.time()))
             self.db.execute('INSERT INTO manual_completions(claim_id,email,owner,completed_at) VALUES(?,?,?,?)',
                             (claim_id, email, owner, stamp))

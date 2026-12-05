@@ -47,6 +47,9 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(ledger.get(first['email'])['status'], 'awaiting_email')
             self.assertEqual(ledger.get(first['email'])['registration_status'], 'confirmed')
             self.assertEqual(ledger.job_counts().get('queued'), 1)
+            self.assertEqual(ledger.db.execute(
+                "SELECT priority FROM jobs WHERE email=? AND kind='activation'",
+                (first['email'],)).fetchone()[0], 3)
             self.assertTrue(ledger.complete_manual_human('alice', first['claim_id'])['already_completed'])
             self.assertEqual(ledger.job_counts().get('queued'), 1)
             ledger.close()
@@ -159,6 +162,9 @@ class CoreTests(unittest.TestCase):
             ledger.complete_human_registration('alice', first['claim_id'])
             self.assertEqual(ledger.get(first['email'])['status'], 'awaiting_email')
             self.assertEqual(ledger.job_counts().get('queued'), 1)
+            self.assertEqual(ledger.db.execute(
+                "SELECT priority FROM jobs WHERE email=? AND kind='activation'",
+                (first['email'],)).fetchone()[0], 3)
             ledger.db.execute('UPDATE human_claims SET deadline=0 WHERE claim_id=?', (second['claim_id'],))
             self.assertEqual(ledger.expire_claims(), [second['claim_id']])
             self.assertEqual(ledger.get(second['email'])['status'], 'human')
@@ -448,6 +454,21 @@ class CoreTests(unittest.TestCase):
                              ['mail', 'registration', 'activation', 'login'])
             self.assertEqual([ledger.pop_job()['kind'] for _ in accounts],
                              ['mail', 'registration', 'activation', 'login'])
+            ledger.close()
+
+    def test_new_activation_does_not_jump_ahead_of_older_due_activation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Ledger(Path(directory)/'tasks.db')
+            accounts, _ = parse_accounts('\n'.join(
+                ROW.replace('person@', f'person{i}@') for i in range(2)))
+            ledger.import_accounts(accounts)
+            ledger.enqueue_job(accounts[0].email, 'activation')
+            ledger.db.execute("UPDATE jobs SET run_after=run_after-60 WHERE email=?",
+                              (accounts[0].email,))
+            ledger.set(accounts[1].email, 'human')
+            claim = ledger.claim_next_human('alice', mode='manual')
+            ledger.complete_manual_human('alice', claim['claim_id'])
+            self.assertEqual(ledger.pop_job()['email'], accounts[0].email)
             ledger.close()
 
     def test_one_queue_assigns_distinct_intake_jobs_before_activation(self):

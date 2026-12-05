@@ -154,7 +154,7 @@ function render() {
   $('count-mail').textContent = state.rows.filter(r=>r.mail_status==='usable').length;
   $('count-registered').textContent = state.rows.filter(r=>['confirmed','existing'].includes(r.registration_status)).length;
   $('count-success').textContent = state.rows.filter(r=>['activated','verified'].includes(r.activation_status)).length;
-  $('run-status').textContent = state.mail_opening ? '正在打开对应邮箱的收件箱' : state.importing ? '正在读取提货链接并保存邮箱' : state.running ? (state.paused ? '已暂停 · 点击继续恢复' : `${state.current_activity || '队列准备中'}${state.current ? ' · ' + state.current : ''}`) : `就绪 · 后台待执行 ${state.background_jobs?.queued || 0} 项 · 需核对 ${state.background_jobs?.review || 0} 项`;
+  $('run-status').textContent = state.mail_opening ? '正在打开对应邮箱的收件箱' : state.importing ? '正在读取提货链接并保存邮箱' : state.running ? (state.paused ? '已暂停 · 点击继续恢复' : `${state.current_activity || '队列准备中'}${state.current ? ' · ' + state.current : ''}`) : `${state.background_paused ? '后台队列已暂停' : '就绪'} · 后台待执行 ${state.background_jobs?.queued || 0} 项 · 需核对 ${state.background_jobs?.review || 0} 项`;
   for (const id of ['start','activate','import','import-link','delivery-link','file','accounts','timeout','authorized','clear']) $(id).disabled = state.running || state.importing || state.mail_opening;
   renderLinkPages();
   for (const button of document.querySelectorAll('.column-check')) button.disabled = state.running || state.importing || state.mail_opening;
@@ -168,6 +168,7 @@ function render() {
   }));
   $('pause').disabled = !state.running; $('stop').disabled = !state.running;
   $('pause').textContent = state.paused ? '继续' : '暂停';
+  $('background-pause').textContent = state.background_paused ? '继续后台队列' : '暂停后台队列';
   const current = state.rows.find(r=>r.email===state.current);
   const attention = state.running && state.operation !== 'check' && current && ['human','review'].includes(current.status);
   $('attention').hidden = !attention;
@@ -433,6 +434,7 @@ async function action(name, extra = {}) {
   catch (error) { toast(error.message); }
 }
 $('pause').addEventListener('click', () => action(state.paused?'resume':'pause'));
+$('background-pause').addEventListener('click', () => action(state.background_paused ? 'resume_background' : 'pause_background'));
 $('stop').addEventListener('click', () => action('stop'));
 $('skip').addEventListener('click', () => action('skip'));
 $('focus').addEventListener('click', () => action('focus'));
