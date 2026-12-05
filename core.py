@@ -682,7 +682,7 @@ class Ledger:
     def defer_queued_intake(self, delay):
         until = time.time() + delay
         with self.lock, self.db:
-            return self.db.execute("""UPDATE jobs SET run_after=MAX(run_after,?)
+            return self.db.execute("""UPDATE jobs SET run_after=?
                 WHERE kind='intake' AND state='queued'""", (until,)).rowcount
 
     def has_active_intake(self):

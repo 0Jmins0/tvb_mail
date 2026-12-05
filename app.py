@@ -30,7 +30,7 @@ CHECK_STAGES = ('mail', 'registration', 'activation', 'login')
 LINK_PAGE_SIZES = (200, 500, 1000)
 LINK_SESSION_TTL = 900
 ACTIVATION_RETRY_SECONDS = max(30, int(os.environ.get('TVB_ACTIVATION_RETRY_SECONDS', '300')))
-INTAKE_RETRY_SECONDS = max(60, int(os.environ.get('TVB_INTAKE_RETRY_SECONDS', '600')))
+INTAKE_RETRY_SECONDS = max(5, int(os.environ.get('TVB_INTAKE_RETRY_SECONDS', '5')))
 
 
 def prerequisite_error(row, stage):
@@ -203,7 +203,7 @@ class Service:
                 if engine.batch_halted:
                     self.ledger.defer_queued_intake(INTAKE_RETRY_SECONDS)
                     self.event('', 'intake_retry',
-                               f'邮箱工具限制访问或浏览器异常；入池任务保留，{INTAKE_RETRY_SECONDS // 60} 分钟后重试。')
+                               f'邮箱工具限制访问或浏览器异常；入池任务保留，{INTAKE_RETRY_SECONDS} 秒后重试。')
             else:
                 engine.check([account], job['kind'], TVB_PASSWORD, interval=0,
                              activation_timeout=self.activation_timeout)
@@ -440,8 +440,9 @@ class Service:
             if not activity and self.intake_active:
                 next_run = self.ledger.next_intake_run_after()
                 if next_run and next_run > time.time():
-                    minutes = max(1, int((next_run - time.time() + 59) // 60))
-                    activity = f'邮箱工具暂时限制访问，约 {minutes} 分钟后恢复入池'
+                    seconds = max(1, int(next_run - time.time() + .999))
+                    wait = f'{seconds} 秒' if seconds < 60 else f'{(seconds + 59) // 60} 分钟'
+                    activity = f'邮箱工具暂时限制访问，约 {wait}后恢复入池'
             return {'demo': self.demo, 'running': self.running(), 'importing': self.importing,
                     'tvb_password': TVB_PASSWORD,
                     'mail_opening': self.mail_opening,

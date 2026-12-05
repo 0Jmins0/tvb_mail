@@ -664,13 +664,14 @@ class ServerTests(unittest.TestCase):
                 while time.monotonic() < deadline:
                     waiting = self.ledger.db.execute("""SELECT COUNT(*) FROM jobs
                         WHERE kind='intake' AND state='queued' AND run_after>?""",
-                        (time.time() + 30,)).fetchone()[0]
+                        (time.time() + 2,)).fetchone()[0]
                     if waiting >= 2:
                         break
                     time.sleep(.02)
                 self.assertGreaterEqual(waiting, 2)
                 self.assertTrue(self.service.running())
                 self.assertEqual(self.service.queue_snapshot()['waiting'][0]['kind'], 'intake')
+                self.assertLessEqual(self.ledger.next_intake_run_after() - time.time(), 5)
         finally:
             release.set()
         deadline = time.monotonic() + 4
@@ -678,7 +679,7 @@ class ServerTests(unittest.TestCase):
             if not any(item['kind'] == 'intake' for item in self.service.queue_snapshot()['running']):
                 break
             time.sleep(.02)
-        self.assertIn('分钟后恢复入池', self.service.snapshot()['current_activity'])
+        self.assertIn('秒后恢复入池', self.service.snapshot()['current_activity'])
 
     def test_two_operators_receive_distinct_human_links(self):
         second = ROW.replace('test@example.com','second@example.com')
