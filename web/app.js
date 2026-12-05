@@ -155,7 +155,7 @@ function render() {
   $('count-registered').textContent = state.rows.filter(r=>['confirmed','existing'].includes(r.registration_status)).length;
   $('count-success').textContent = state.rows.filter(r=>['activated','verified'].includes(r.activation_status)).length;
   $('run-status').textContent = state.mail_opening ? '正在打开对应邮箱的收件箱' : state.importing ? '正在读取提货链接并保存邮箱' : state.running ? (state.paused ? '已暂停 · 点击继续恢复' : `${state.current_activity || '队列准备中'}${state.current ? ' · ' + state.current : ''}`) : `就绪 · 后台待执行 ${state.background_jobs?.queued || 0} 项 · 需核对 ${state.background_jobs?.review || 0} 项`;
-  for (const id of ['start','activate','import','import-link','delivery-link','file','accounts','timeout','interval','authorized','clear']) $(id).disabled = state.running || state.importing || state.mail_opening;
+  for (const id of ['start','activate','import','import-link','delivery-link','file','accounts','timeout','authorized','clear']) $(id).disabled = state.running || state.importing || state.mail_opening;
   renderLinkPages();
   for (const button of document.querySelectorAll('.column-check')) button.disabled = state.running || state.importing || state.mail_opening;
   for (const button of document.querySelectorAll('.open-mail')) button.disabled = publicDashboard || state.demo || state.running || state.importing || state.mail_opening || button.dataset.loaded !== 'true';
@@ -212,7 +212,7 @@ async function poll() {
 function renderLiveQueue() {
   const queue = state.queue || {running:[], waiting:[], running_count:0, waiting_count:0, recent_login:[]};
   const labels = {mail:'检查邮箱', registration:'检查注册', activation:'检查激活',
-    login:'检查登录', register:'注册', new:'注册', check:'检查', human:'人机验证'};
+    login:'检查登录', register:'检查邮箱并入池', new:'注册', check:'检查', human:'人机验证'};
   for (const [status, target] of [['running','queue-running'], ['waiting','queue-waiting']]) {
     const items = queue[status] || [], count = queue[status+'_count'] || 0;
     $(target+'-count').textContent = count;
@@ -403,8 +403,8 @@ async function start(mode) {
   if (mode === 'activation' && !confirm('只继续已提交账号的收信和激活，不会重新注册。确定继续？')) return;
   try {
     const result = await api('/api/start', {authorized: true, mode,
-      timeout: Number($('timeout').value), interval: Number($('interval').value), emails: [...selected]});
-    toast(`已开始 ${result.count} 个任务。`); await poll();
+      timeout: Number($('timeout').value), emails: [...selected]});
+    toast(`已开始 ${result.count} 个账号的${mode === 'new' ? '邮箱检查与入池' : '激活检查'}。`); await poll();
   } catch (error) { toast(error.message); }
 }
 $('start').addEventListener('click', () => start('new'));

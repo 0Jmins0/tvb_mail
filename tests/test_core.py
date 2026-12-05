@@ -72,17 +72,29 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(ledger.confirm_manual_activation([account.email]), 0)
             ledger.close()
 
-    def test_manual_activation_recovers_registration_after_mail_timeout(self):
+    def test_old_activation_age_review_resumes_on_restart(self):
         with tempfile.TemporaryDirectory() as directory:
-            ledger = Ledger(Path(directory)/'tasks.db')
+            path = Path(directory)/'tasks.db'
+            ledger = Ledger(path)
             account = parse_accounts(ROW)[0][0]
             ledger.import_accounts([account])
             ledger.set(account.email, 'human')
             claim = ledger.claim_next_human('alice', mode='manual')
             ledger.complete_manual_human('alice', claim['claim_id'])
             original = ledger.get(account.email)['submitted_at']
-            self.assertTrue(ledger.return_to_registration(account.email))
-            self.assertIsNone(ledger.get(account.email)['submitted_at'])
+            with ledger.db:
+                ledger.db.execute("""UPDATE tasks SET status='review',activation_status='review',
+                    note='等待激活邮件超时；保留注册提交记录，请核对邮件或 TVB 页面。'
+                    WHERE email=?""", (account.email,))
+                ledger.db.execute("UPDATE jobs SET state='review' WHERE email=?", (account.email,))
+            ledger.close()
+            ledger = Ledger(path)
+            resumed = ledger.get(account.email)
+            self.assertEqual((resumed['status'], resumed['registration_status'],
+                              resumed['activation_status'], resumed['submitted_at']),
+                             ('awaiting_email', 'confirmed', 'awaiting_email', original))
+            self.assertEqual(ledger.job_counts().get('queued'), 1)
+            self.assertEqual(ledger.human_candidates(), [])
             self.assertEqual(ledger.confirm_manual_activation([account.email]), 1)
             row = ledger.get(account.email)
             self.assertEqual((row['status'], row['registration_status'], row['activation_status'],
@@ -345,8 +357,9 @@ class CoreTests(unittest.TestCase):
         self.assertIsNone(new_link([msg], {link}, current.isoformat(), current))
         self.assertIsNone(new_link([dict(msg, subject='Other')], set(), current.isoformat(), current))
         self.assertIsNone(new_link([dict(msg, date=(current-timedelta(days=1)).strftime('%Y/%m/%d %H:%M'))], set(), current.isoformat(), current))
-        with self.assertRaises(ValueError):
-            new_link([msg], set(), (current-timedelta(days=4)).isoformat(), current)
+        old_start = current - timedelta(days=4)
+        old_message = dict(msg, date=(old_start+timedelta(minutes=1)).strftime('%Y/%m/%d %H:%M'))
+        self.assertEqual(new_link([old_message], set(), old_start.isoformat(), current), link)
         with self.assertRaises(ValueError):
             new_link([msg,dict(msg,preview='https://id.tvb.com/tc/email/verify/another')], set(), current.isoformat(), current)
 
@@ -419,6 +432,20 @@ class CoreTests(unittest.TestCase):
             self.assertEqual({item['number'] for item in queue['waiting']}, {3})
             self.assertIsInstance(queue['waiting'][0]['run_after'], float)
             self.assertEqual(ledger.get(claim['email'])['number'], 2)
+            ledger.close()
+
+    def test_background_checks_prioritize_registration_before_activation_and_login(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Ledger(Path(directory)/'tasks.db')
+            accounts, _ = parse_accounts('\n'.join(
+                ROW.replace('person@', f'person{i}@') for i in range(4)))
+            ledger.import_accounts(accounts)
+            for account, kind in zip(accounts, ('login', 'activation', 'registration', 'mail')):
+                ledger.enqueue_job(account.email, kind)
+            self.assertEqual([item['kind'] for item in ledger.queue_snapshot()['waiting']],
+                             ['mail', 'registration', 'activation', 'login'])
+            self.assertEqual([ledger.pop_job()['kind'] for _ in accounts],
+                             ['mail', 'registration', 'activation', 'login'])
             ledger.close()
 
     def test_finished_login_check_remains_visible_in_queue_snapshot(self):

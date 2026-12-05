@@ -159,6 +159,48 @@ class EngineTests(unittest.TestCase):
         self.run_sync()
         self.assertEqual(self.runtime.submissions, 2)
 
+    def test_registration_batch_queues_activation_after_all_registrations(self):
+        self.engine.run(self.accounts, 'Example123', interval=0, defer_activation=True)
+        self.assertEqual(self.runtime.submissions, 2)
+        self.assertEqual(self.runtime.activations, 0)
+        self.assertTrue(all(row['status'] == 'awaiting_email' for row in self.ledger.rows()))
+        self.assertEqual([item['kind'] for item in self.ledger.queue_snapshot()['waiting']],
+                         ['activation', 'activation'])
+
+    def test_batch_mail_check_puts_usable_accounts_in_pool_without_registering(self):
+        self.runtime.history = True
+        self.engine.queue_usable_mailboxes(self.accounts)
+        self.assertEqual(self.runtime.submissions, 0)
+        self.assertEqual(self.runtime.activations, 0)
+        self.assertEqual(self.runtime.closed, 2)
+        self.assertTrue(all(row['status'] == 'human' and row['mail_status'] == 'usable'
+                            and row['registration_status'] == 'not_started'
+                            and row['submitted_at'] is None for row in self.ledger.rows()))
+        self.assertFalse(any(event[1] == 'interval' for event in self.events))
+
+    def test_batch_uses_saved_usable_status_without_opening_browser(self):
+        self.ledger.progress(self.accounts[0].email, mail='usable')
+        self.engine.runtime_factory = lambda: (_ for _ in ()).throw(AssertionError('browser opened'))
+        self.engine.queue_usable_mailboxes([self.accounts[0]])
+        self.assertEqual(self.ledger.get(self.accounts[0].email)['status'], 'human')
+
+    def test_unusable_mailbox_never_enters_pool(self):
+        self.runtime.issue = TaskIssue('邮箱封禁。')
+        self.engine.queue_usable_mailboxes(self.accounts)
+        self.assertEqual(len(self.ledger.human_candidates()), 0)
+        self.assertTrue(all(row['status'] == 'failed' and row['mail_status'] == 'blocked'
+                            for row in self.ledger.rows()))
+
+    def test_local_human_submission_can_queue_activation(self):
+        self.runtime.captcha.clear()
+        self.run_sync([self.accounts[0]])
+        self.runtime.captcha.set()
+        self.assertTrue(self.engine.resume_human(self.accounts[0], 'Example123',
+                                                 timeout=1, defer_activation=True))
+        self.assertEqual(self.ledger.get(self.accounts[0].email)['status'], 'awaiting_email')
+        self.assertEqual(self.runtime.activations, 0)
+        self.assertEqual(self.ledger.queue_snapshot()['waiting'][0]['kind'], 'activation')
+
     def test_activation_check_syncs_previously_confirmed_status(self):
         account = self.accounts[0]
         self.ledger.set(account.email, 'review', submitted_at=now(), verified_by='user')

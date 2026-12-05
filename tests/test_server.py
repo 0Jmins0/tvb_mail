@@ -1,4 +1,5 @@
 import http.client
+import gzip
 import json
 import tempfile
 import threading
@@ -48,7 +49,10 @@ class ServerTests(unittest.TestCase):
             h['Content-Type'] = 'application/json'
         connection.request('POST' if body else 'GET', path, body, h)
         response = connection.getresponse()
-        data, status, result_headers = response.read().decode(), response.status, dict(response.getheaders())
+        raw, status, result_headers = response.read(), response.status, dict(response.getheaders())
+        if result_headers.get('Content-Encoding') == 'gzip':
+            raw = gzip.decompress(raw)
+        data = raw.decode()
         connection.close()
         return status, data, result_headers
 
@@ -178,10 +182,20 @@ class ServerTests(unittest.TestCase):
         self.server.service = Service(self.ledger, demo=True)
         self.assertFalse(self.server.service.snapshot()['rows'][0]['credential_loaded'])
 
+    def test_large_state_response_uses_gzip_when_requested(self):
+        text = '\n'.join(ROW.replace('test@example.com', f'u{i}@example.com')
+                         for i in range(200))
+        self.assertEqual(self.request('/api/import', {'text':text})[0], 200)
+        status, body, headers = self.request('/api/state', headers={'Accept-Encoding':'gzip'})
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get('Content-Encoding'), 'gzip')
+        self.assertEqual(len(json.loads(body)['rows']), 200)
+        self.assertLess(int(headers['Content-Length']), len(body.encode()))
+
     def test_start_requires_explicit_ack_and_valid_settings(self):
         self.request('/api/import', {'text':ROW})
         self.assertEqual(self.request('/api/start', {})[0], 400)
-        self.assertEqual(self.request('/api/start', {'authorized':True,'interval':0})[0], 400)
+        self.assertEqual(self.request('/api/start', {'authorized':True,'timeout':0})[0], 400)
 
     def test_saved_progress_needs_credentials_reimported(self):
         accounts, _ = parse_accounts(ROW)
@@ -297,7 +311,7 @@ class ServerTests(unittest.TestCase):
         self.assertIn('登录检查中断', row['note'])
         self.assertEqual(self.ledger.job_counts().get('review'), 1)
 
-    def test_activation_mail_timeout_returns_to_registration_queue(self):
+    def test_old_activation_submission_stays_queued_without_age_limit(self):
         self.request('/api/import', {'text':ROW})
         email = 'test@example.com'
         old = (datetime.now(timezone(timedelta(hours=8))) - timedelta(hours=1)).isoformat()
@@ -305,17 +319,24 @@ class ServerTests(unittest.TestCase):
             self.ledger.db.execute('''UPDATE tasks SET status='awaiting_email',mail_status='usable',
                 registration_status='confirmed',activation_status='awaiting_email',submitted_at=?
                 WHERE email=?''', (old, email))
-        with patch('app.Engine.check'):
+        with patch('app.Engine.check') as check:
             self.ledger.enqueue_job(email, 'activation')
             self.service.jobs_wake.set()
             deadline = time.monotonic() + 4
-            while time.monotonic() < deadline and self.ledger.get(email)['status'] != 'human':
+            while time.monotonic() < deadline:
+                job = self.ledger.db.execute(
+                    "SELECT state,attempts FROM jobs WHERE email=? AND kind='activation'", (email,)).fetchone()
+                if job['state'] == 'queued' and job['attempts'] == 1:
+                    break
                 time.sleep(.03)
+            check.assert_called_once()
         row = self.ledger.get(email)
-        self.assertEqual(row['status'], 'human')
-        self.assertEqual(row['registration_status'], 'form_ready')
-        self.assertIsNone(row['submitted_at'])
-        self.assertEqual(len(self.ledger.human_candidates()), 1)
+        self.assertEqual(job['state'], 'queued')
+        self.assertEqual(row['status'], 'awaiting_email')
+        self.assertEqual(row['registration_status'], 'confirmed')
+        self.assertEqual(row['activation_status'], 'awaiting_email')
+        self.assertEqual(row['submitted_at'], old)
+        self.assertEqual(len(self.ledger.human_candidates()), 0)
 
     def test_unconfirmed_opened_activation_link_stays_in_retry_queue(self):
         self.request('/api/import', {'text':ROW})
@@ -345,7 +366,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.ledger.get(email)['activation_status'], 'link_opened')
         self.assertEqual(self.ledger.queue_snapshot()['waiting'][0]['number'], 1)
 
-    def test_old_opened_activation_link_requires_review_without_reopening(self):
+    def test_old_opened_activation_link_remains_in_retry_queue(self):
         self.request('/api/import', {'text':ROW})
         email = 'test@example.com'
         old = (datetime.now(timezone(timedelta(hours=8))) - timedelta(hours=1)).isoformat()
@@ -357,11 +378,16 @@ class ServerTests(unittest.TestCase):
             self.ledger.enqueue_job(email, 'activation')
             self.service.jobs_wake.set()
             deadline = time.monotonic() + 4
-            while time.monotonic() < deadline and self.ledger.get(email)['activation_status'] != 'review':
+            while time.monotonic() < deadline:
+                job = self.ledger.db.execute(
+                    "SELECT state,attempts FROM jobs WHERE email=? AND kind='activation'", (email,)).fetchone()
+                if job['state'] == 'queued' and job['attempts'] == 1:
+                    break
                 time.sleep(.03)
-            check.assert_not_called()
-        self.assertEqual(self.ledger.get(email)['activation_status'], 'review')
-        self.assertEqual(self.ledger.queue_snapshot()['waiting_count'], 0)
+            check.assert_called_once()
+        self.assertEqual(job['state'], 'queued')
+        self.assertEqual(self.ledger.get(email)['activation_status'], 'link_opened')
+        self.assertEqual(self.ledger.queue_snapshot()['waiting_count'], 1)
 
     def test_explicit_manual_activation_confirmation_updates_account(self):
         self.request('/api/import', {'text':ROW})
@@ -529,6 +555,8 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.ledger.get('test@example.com')['status'], 'human')
         self.service.worker.join(4)
         self.assertEqual(self.ledger.get('test@example.com')['status'], 'human')
+        self.assertEqual(self.ledger.get('test@example.com')['registration_status'], 'not_started')
+        self.assertIsNone(self.ledger.get('test@example.com')['submitted_at'])
         status, body, _ = self.request('/api/resume-human', {'email':'test@example.com'})
         self.assertEqual(status, 200)
         self.assertFalse(json.loads(body)['queued'])
@@ -538,6 +566,9 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.service.engine.current, 'test@example.com')
         self.request('/api/action', {'action':'demo_continue'})
         self.service.worker.join(4)
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline and self.ledger.get('test@example.com')['status'] != 'success':
+            time.sleep(.03)
         self.assertEqual(self.ledger.get('test@example.com')['status'], 'success')
         self.assertEqual(self.ledger.get('test@example.com')['activation_status'], 'activated')
         self.assertEqual(self.ledger.get('test@example.com')['followup_status'], 'todo')
@@ -617,6 +648,9 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request('/api/action', {'action':'demo_continue'})[0], 200)
         self.service.worker.join(5)
         self.assertFalse(self.service.running())
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline and self.ledger.get('test@example.com')['status'] != 'success':
+            time.sleep(.03)
         self.assertEqual(self.ledger.get('test@example.com')['status'], 'success')
         self.assertEqual(self.ledger.get('second@example.com')['status'], 'human')
 

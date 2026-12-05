@@ -1,5 +1,6 @@
 """Visible-browser workflow. Captchas are left to the user; no bypass or stealth."""
 import re
+from contextlib import ExitStack
 import random
 import threading
 import time
@@ -490,8 +491,8 @@ class Engine:
             self.activity = ''
             self.notify('', 'finished', '本轮阶段检查已结束。')
 
-    def resume_human(self, account, password, timeout=300):
-        """Run one explicitly selected CAPTCHA task, then check activation serially."""
+    def resume_human(self, account, password, timeout=300, defer_activation=False):
+        """Run one selected CAPTCHA task and optionally queue activation for later."""
         row = self.ledger.get(account.email)
         if not row or row['status'] != 'human' or row['submitted_at']:
             return False
@@ -543,12 +544,73 @@ class Engine:
             self.update(account.email, status, '页面或连接异常；保留进度，未自动重试。')
         finally:
             self.current = None
-        if submitted and not self.control.stop.is_set():
-            self.announce(account.email, 'activation_queued', '注册页面已关闭；正在串行检查激活邮件。')
-            self.check([account], 'activation', password, interval=0)
+        if submitted:
+            if defer_activation:
+                self.ledger.enqueue_job(account.email, 'activation')
+                self.announce(account.email, 'activation_queued', '注册已提交；激活检查已排在注册任务后。')
+            elif not self.control.stop.is_set():
+                self.announce(account.email, 'activation_queued', '注册页面已关闭；正在串行检查激活邮件。')
+                self.check([account], 'activation', password, interval=0)
         return submitted
 
-    def run(self, accounts, password, mode='new', timeout=180, interval=20, between_accounts=None):
+    def queue_usable_mailboxes(self, accounts, between_accounts=None):
+        """Check mailbox access and put usable, unsubmitted accounts in the human pool."""
+        self.runtime_error = False
+        try:
+            with ExitStack() as stack:
+                runtime = None
+                for account in accounts:
+                    self.control.skip.clear()
+                    self.control.checkpoint()
+                    row = self.ledger.get(account.email)
+                    if not row or row['submitted_at'] or row['status'] not in ('queued', 'failed', 'stopped'):
+                        continue
+                    self.current = account.email
+                    task = None
+                    try:
+                        if row['mail_status'] != 'usable':
+                            self.ledger.progress(account.email, mail='checking')
+                            self.update(account.email, 'checking', '正在检查邮箱是否可用。')
+                            if runtime is None:
+                                runtime = stack.enter_context(self.runtime_factory())
+                            task = runtime.task(account, self.control)
+                            task.prepare_mail()
+                            self.ledger.progress(account.email, mail='usable')
+                        self.update(account.email, 'human', '邮箱可用，已进入成员领取池；尚未尝试 TVB 注册。')
+                    except Skipped:
+                        self.update(account.email, 'stopped', '已跳过本次邮箱检查。')
+                    except Cancelled:
+                        self.update(account.email, 'stopped', '已停止邮箱检查；可重新加入批次。')
+                        raise
+                    except TaskIssue as exc:
+                        value = 'blocked' if re.search(r'封禁|失效|无效|過期|过期', str(exc)) else 'error'
+                        self.ledger.progress(account.email, mail=value)
+                        self.update(account.email, 'failed', str(exc))
+                        if exc.halt_batch:
+                            break
+                    except Exception:
+                        self.ledger.progress(account.email, mail='error')
+                        self.update(account.email, 'failed', '邮箱页面或连接异常；整批已停止。')
+                        self.notify('', 'error', '邮箱检查中断；详细异常已隐藏。')
+                        break
+                    finally:
+                        if task:
+                            task.close()
+                        self.current = None
+                    if between_accounts:
+                        between_accounts()
+        except Cancelled:
+            pass
+        except Exception:
+            self.runtime_error = True
+            self.notify('', 'error', '邮箱检查无法启动；未继续处理整批。')
+        finally:
+            self.current = None
+            self.activity = ''
+            self.notify('', 'finished', '本轮邮箱检查与入池已结束。')
+
+    def run(self, accounts, password, mode='new', timeout=180, interval=20,
+            between_accounts=None, defer_activation=False):
         try:
             with self.runtime_factory() as runtime:
                 for index, account in enumerate(accounts):
@@ -563,7 +625,7 @@ class Engine:
                                                  or row['mail_status'] != 'usable'
                                                  or row['registration_status'] != 'confirmed'):
                         continue
-                    task, phase, waiting_human = None, 'checking', False
+                    task, phase, advance_early = None, 'checking', False
                     try:
                         self.ledger.progress(account.email, mail='checking')
                         self.update(account.email, 'checking', '正在导入邮箱并检查收件箱及垃圾箱。')
@@ -581,7 +643,7 @@ class Engine:
                             if not task.captcha_ready():
                                 self.ledger.progress(account.email, registration='captcha')
                                 self.update(account.email, 'human', '待人机验证：已跳过此账号；点击账号旁的验证入口后继续。')
-                                waiting_human = True
+                                advance_early = True
                                 continue
                             self.control.checkpoint()
                             stamp = self.ledger.claim_submission(account.email)
@@ -590,6 +652,13 @@ class Engine:
                             self.announce(account.email, 'submitting', '正在提交 TVB 注册请求。')
                             task.submit()
                             self.ledger.progress(account.email, registration='confirmed')
+                            if defer_activation:
+                                self.ledger.progress(account.email, activation='awaiting_email')
+                                self.update(account.email, 'awaiting_email',
+                                            '注册已提交；激活检查已排在注册任务后。')
+                                self.ledger.enqueue_job(account.email, 'activation')
+                                advance_early = True
+                                continue
                         else:
                             stamp, old = row['submitted_at'], set()
                         phase = 'awaiting_email'
@@ -666,10 +735,11 @@ class Engine:
                         if task:
                             task.close()
                         self.current = None
-                        if waiting_human:
+                        if advance_early:
                             if between_accounts:
                                 between_accounts()
                             if index + 1 < len(accounts):
+                                self.announce('', 'interval', f'等待 {interval:g} 秒后处理下一个账号。')
                                 self.control.sleep(interval)
                     if between_accounts:
                         between_accounts()

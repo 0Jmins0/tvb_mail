@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Loopback-only dashboard for the registration queue."""
 import argparse
+import gzip
 import hashlib
 import hmac
 import json
@@ -11,7 +12,6 @@ import tempfile
 import threading
 import time
 import webbrowser
-from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
 from pathlib import Path
@@ -28,7 +28,6 @@ TVB_PASSWORD = 'Chilam0827'
 CHECK_STAGES = ('mail', 'registration', 'activation', 'login')
 LINK_PAGE_SIZES = (200, 500, 1000)
 LINK_SESSION_TTL = 900
-ACTIVATION_WAIT_SECONDS = max(60, int(os.environ.get('TVB_ACTIVATION_WAIT_SECONDS', '1800')))
 ACTIVATION_RETRY_SECONDS = max(30, int(os.environ.get('TVB_ACTIVATION_RETRY_SECONDS', '300')))
 
 
@@ -105,6 +104,12 @@ class Service:
         while not self.jobs_stop.is_set():
             job = None
             try:
+                with self.lock:
+                    registration_busy = self.running() and self.operation in ('register', 'human')
+                if registration_busy:
+                    self.jobs_wake.wait(.5)
+                    self.jobs_wake.clear()
+                    continue
                 job = self.ledger.pop_job()
                 if not job:
                     self.jobs_wake.wait(1)
@@ -123,15 +128,6 @@ class Service:
                     self.ledger.discard_job(job['id'])
                     self.event(account.email, 'background_skipped', f'{job["kind"]}检查未启动：{unmet}')
                     continue
-                if job['kind'] == 'activation' and row['activation_status'] in ('link_found', 'link_opened'):
-                    elapsed = (datetime.now(datetime.fromisoformat(row['submitted_at']).tzinfo)
-                               - datetime.fromisoformat(row['submitted_at'])).total_seconds()
-                    if elapsed >= ACTIVATION_WAIT_SECONDS:
-                        self.ledger.progress(account.email, activation='review')
-                        self.ledger.note(account.email, '已发现激活邮件，但未能确认激活；请人工核对，避免重复注册。')
-                        self.ledger.finish_job(job['id'], 'review')
-                        self.event(account.email, 'activation_review', '已发现激活邮件但未确认，已转人工核对。')
-                        continue
                 factory = DemoRuntime if self.demo else lambda: BrowserRuntime(
                     headless=job['kind'] != 'login')
                 engine = Engine(self.ledger, self.event, factory)
@@ -149,22 +145,10 @@ class Service:
                     self.ledger.finish_job(job['id'], 'review')
                 elif (job['kind'] == 'activation' and row['status'] == 'awaiting_email'
                       and row['activation_status'] in ('awaiting_email', 'link_found', 'link_opened')):
-                    elapsed = (datetime.now(datetime.fromisoformat(row['submitted_at']).tzinfo)
-                               - datetime.fromisoformat(row['submitted_at'])).total_seconds()
-                    if (row['activation_status'] == 'awaiting_email' and elapsed >= ACTIVATION_WAIT_SECONDS
-                            and self.ledger.return_to_registration(account.email)):
-                        self.ledger.finish_job(job['id'], 'done')
-                        self.event(account.email, 'registration_requeued', '激活邮件等待超时，已返回注册队列。')
-                    elif row['activation_status'] in ('link_found', 'link_opened') and elapsed >= ACTIVATION_WAIT_SECONDS:
-                        self.ledger.progress(account.email, activation='review')
-                        self.ledger.note(account.email, '已发现激活邮件，但未能确认激活；请人工核对，避免重复注册。')
-                        self.ledger.finish_job(job['id'], 'review')
-                        self.event(account.email, 'activation_review', '已发现激活邮件但未确认，已转人工核对。')
-                    else:
-                        self.ledger.finish_job(job['id'], 'queued', delay=ACTIVATION_RETRY_SECONDS)
-                        if row['activation_status'] in ('link_found', 'link_opened'):
-                            self.ledger.note(account.email, '已发现激活邮件，尚未确认成功；后台已安排复查。')
-                            self.event(account.email, 'activation_retry', '激活结果未确认，已安排下一次检查。')
+                    self.ledger.finish_job(job['id'], 'queued', delay=ACTIVATION_RETRY_SECONDS)
+                    if row['activation_status'] in ('link_found', 'link_opened'):
+                        self.ledger.note(account.email, '已发现激活邮件，尚未确认成功；后台已安排复查。')
+                        self.event(account.email, 'activation_retry', '激活结果未确认，已安排下一次检查。')
                 elif engine.runtime_error:
                     if job['kind'] == 'login':
                         self.ledger.progress(account.email, login='review')
@@ -336,7 +320,7 @@ class Service:
             if account and row and row['status'] == 'human' and not row['submitted_at']:
                 try:
                     self.engine.control.skip.clear()
-                    self.engine.resume_human(account, TVB_PASSWORD)
+                    self.engine.resume_human(account, TVB_PASSWORD, defer_activation=True)
                 except Exception:
                     self.event(account.email, 'error', '人机验证任务中断；进度已保留。')
 
@@ -511,11 +495,9 @@ class Service:
             mode = payload.get('mode', 'new')
             if mode not in ('new', 'activation'):
                 raise ValueError('无效的任务模式。')
-            timeout, interval = payload.get('timeout', 180), payload.get('interval', 20)
+            timeout = payload.get('timeout', 180)
             if type(timeout) is not int or not 30 <= timeout <= 900:
                 raise ValueError('收信等待时间应为 30–900 秒。')
-            if type(interval) is not int or not 10 <= interval <= 300:
-                raise ValueError('账号间隔应为 10–300 秒。')
             selected = payload.get('emails', [])
             if not isinstance(selected, list) or not all(isinstance(x, str) for x in selected):
                 raise ValueError('邮箱选择格式不正确。')
@@ -543,10 +525,16 @@ class Service:
             runtime_factory = DemoRuntime if self.demo else lambda: BrowserRuntime(headless=True)
             engine = Engine(self.ledger, self.event, runtime_factory)
             operation = 'activation' if mode == 'activation' else 'register'
-            self.launch_worker(engine, operation, lambda: engine.run(
-                accounts, password, mode=mode, timeout=timeout,
-                interval=.3 if self.demo else interval, between_accounts=self.drain_human))
-            self.event('', 'started', f'已开始 {len(accounts)} 个任务。' + ('当前为模拟演示。' if self.demo else ''))
+            if mode == 'new':
+                work = lambda: engine.queue_usable_mailboxes(accounts, between_accounts=self.drain_human)
+            else:
+                work = lambda: engine.run(accounts, password, mode='activation', timeout=timeout,
+                                          interval=.3 if self.demo else 20,
+                                          between_accounts=self.drain_human)
+            self.launch_worker(engine, operation, work)
+            action = '邮箱检查与入池' if mode == 'new' else '激活检查'
+            self.event('', 'started', f'已开始 {len(accounts)} 个账号的{action}。' +
+                       ('当前为模拟演示。' if self.demo else ''))
             return {'count': len(accounts)}
 
     def check(self, payload):
@@ -734,9 +722,15 @@ class Handler(BaseHTTPRequestHandler):
             data = json.dumps(data, ensure_ascii=False).encode('utf-8')
         elif isinstance(data, str):
             data = data.encode('utf-8')
+        compressed = len(data) >= 32_768 and 'gzip' in self.headers.get('Accept-Encoding', '').lower()
+        if compressed:
+            data = gzip.compress(data, compresslevel=5)
         self.send_response(status)
         self.send_header('Content-Type', kind)
         self.send_header('Content-Length', str(len(data)))
+        if compressed:
+            self.send_header('Content-Encoding', 'gzip')
+            self.send_header('Vary', 'Accept-Encoding')
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('X-Frame-Options', 'DENY')

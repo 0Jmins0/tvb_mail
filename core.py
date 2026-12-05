@@ -124,8 +124,6 @@ def new_link(messages, old_links, submitted_at, clock=None):
     start = datetime.fromisoformat(submitted_at)
     if start.tzinfo is None:
         raise ValueError('提交时间缺少时区，需要人工核对。')
-    if clock - start > timedelta(hours=72):
-        raise ValueError('验证邮件已超过 72 小时，请在 TVB 页面人工处理。')
     candidates = set()
     for msg in messages:
         if msg.get('subject', '').strip() != 'TVB 會員賬戶確認電郵':
@@ -232,6 +230,17 @@ class Ledger:
                 WHERE registration_status='submitted' AND
                 (status IN ('awaiting_email','success')
                  OR activation_status IN ('activated','verified'))""")
+            # Resume checks that an older release stopped solely because of its activation age limit.
+            old_opened_note = '已发现激活邮件，但未能确认激活；请人工核对，避免重复注册。'
+            self.db.execute("""UPDATE tasks SET status='awaiting_email',
+                activation_status=CASE WHEN note=? THEN 'link_opened' ELSE 'awaiting_email' END,
+                note='已取消激活总时限；后台继续检查。',updated_at=?
+                WHERE status='review' AND registration_status='confirmed'
+                  AND activation_status='review' AND submitted_at IS NOT NULL
+                  AND note IN (?,?,?)""",
+                (old_opened_note, now(),
+                 '等待激活邮件超时；保留注册提交记录，请核对邮件或 TVB 页面。',
+                 old_opened_note, '验证邮件已超过 72 小时，请在 TVB 页面人工处理。'))
             self.db.execute("""INSERT INTO jobs(email,kind,state,run_after)
                 SELECT email,'activation','queued',? FROM tasks
                 WHERE status='awaiting_email' AND registration_status='confirmed'
@@ -645,7 +654,9 @@ class Ledger:
 
     def pop_job(self):
         with self.lock, self.db:
-            row = self.db.execute("SELECT * FROM jobs WHERE state='queued' AND run_after<=? ORDER BY run_after,id LIMIT 1",
+            row = self.db.execute("""SELECT * FROM jobs WHERE state='queued' AND run_after<=?
+                ORDER BY CASE kind WHEN 'mail' THEN 0 WHEN 'registration' THEN 1
+                    WHEN 'activation' THEN 2 ELSE 3 END,run_after,id LIMIT 1""",
                                   (time.time(),)).fetchone()
             if not row:
                 return None
@@ -663,17 +674,6 @@ class Ledger:
         """Remove a check whose saved prerequisite state is incomplete."""
         with self.lock, self.db:
             self.db.execute('DELETE FROM jobs WHERE id=?', (job_id,))
-
-    def return_to_registration(self, email):
-        """Return a timed-out confirmed submission to the manual registration queue."""
-        with self.lock, self.db:
-            changed = self.db.execute('''UPDATE tasks SET status='human',
-                registration_status='form_ready', activation_status='not_started',
-                submitted_at=NULL, note='等待激活邮件超时；已返回注册队列，请先核对 TVB 页面再重新提交。',
-                updated_at=? WHERE email=? AND status='awaiting_email'
-                AND registration_status='confirmed' AND activation_status='awaiting_email'
-                AND submitted_at IS NOT NULL''', (now(), email))
-            return changed.rowcount == 1
 
     def job_counts(self):
         with self.lock:
@@ -695,7 +695,10 @@ class Ledger:
             waiting = [dict(row) for row in self.db.execute('''SELECT t.rowid AS number,j.email,j.kind,j.state,
                 t.activation_status,
                 j.run_after,NULL AS owner,'background' AS mode FROM jobs j JOIN tasks t ON t.email=j.email
-                WHERE j.state='queued' ORDER BY j.run_after,j.id LIMIT ?''', (limit,))]
+                WHERE j.state='queued' ORDER BY CASE WHEN j.run_after<=? THEN 0 ELSE 1 END,
+                    CASE j.kind WHEN 'mail' THEN 0
+                    WHEN 'registration' THEN 1 WHEN 'activation' THEN 2 ELSE 3 END,
+                    j.run_after,j.id LIMIT ?''', (time.time(), limit))]
             recent_login = [dict(row) for row in self.db.execute('''SELECT t.rowid AS number,
                 j.email,j.state,j.run_after AS finished_at,t.login_status,t.note
                 FROM jobs j JOIN tasks t ON t.email=j.email
