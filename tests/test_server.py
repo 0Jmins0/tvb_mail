@@ -4,12 +4,13 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 from app import HumanAPIHandler, Server, Service, local_origin
 from automation import TaskIssue
-from core import Ledger, parse_accounts
+from core import Ledger, now, parse_accounts
 
 ROW = 'test@example.com----PRIVATE_MAIL_PASSWORD----00000000-0000-0000-0000-000000000001----PRIVATE_TOKEN'
 
@@ -51,13 +52,18 @@ class ServerTests(unittest.TestCase):
         connection.close()
         return status, data, result_headers
 
-    def test_session_required_and_origin_host_checks(self):
-        self.assertEqual(self.request('/api/state', token=False)[0], 403)
+    def test_local_admin_direct_access_and_origin_host_checks(self):
+        self.assertEqual(self.request('/api/state', token=False)[0], 200)
+        self.assertEqual(self.request('/api/import', {'text':ROW}, token=False)[0], 200)
         self.assertEqual(self.request('/api/state', headers={'Origin':'https://evil.test'})[0], 403)
         self.assertEqual(self.request('/api/state', headers={'Host':'evil.test'})[0], 403)
+        self.assertEqual(self.request('/api/state', token=False,
+                                      headers={'Sec-Fetch-Site':'cross-site'})[0], 403)
+        self.assertEqual(self.request('/api/import', {'text':ROW}, token=False,
+                                      headers={'Sec-Fetch-Site':'cross-site'})[0], 403)
         self.assertEqual(self.request('/api/state')[0], 200)
 
-    def test_public_listener_exposes_only_manual_operator_api(self):
+    def test_public_listener_opens_dashboard_and_member_verification(self):
         origin = 'https://tvb-mail.example.test'
         public = Server(('127.0.0.1', 0), self.service, origin, HumanAPIHandler)
         thread = threading.Thread(target=public.serve_forever, daemon=True)
@@ -80,33 +86,62 @@ class ServerTests(unittest.TestCase):
         try:
             self.ledger.add_operator('helper', 'long-test-password')
             self.assertEqual(request('/')[0], 404)
-            self.assertEqual(request('/api/state')[0], 404)
-            self.assertEqual(request('/api/import', {'text':ROW})[0], 404)
+            self.assertEqual(request('/api/state')[0], 200)
+            self.assertEqual(request('/api/queue')[0], 200)
+            self.assertEqual(request('/api/import', {'text':ROW})[0], 200)
+            self.assertEqual(request('/api/admin/login', {'key':'wrong'})[0], 404)
+            self.assertEqual(request('/api/shutdown', {})[0], 404)
             self.assertEqual(request('/api/human/demo-complete', {})[0], 404)
-            self.assertEqual(request('/api/human/list')[0], 404)
-            self.assertEqual(request('/api/human/input', {})[0], 404)
+            self.assertEqual(request('/api/human/list')[0], 401)
+            self.assertEqual(request('/api/human/input', {})[0], 401)
             self.assertEqual(request('/api/human/manual/current')[0], 401)
+            self.assertEqual(request('/api/human/manual/stats')[0], 401)
+            self.assertEqual(request('/api/human/logout', {})[0], 200)
             self.assertEqual(request('/api/human/manual/current', host='evil.test')[0], 403)
+            status, _, guest_headers = request('/api/human/guest', {})
+            self.assertEqual(status, 200)
+            guest_cookie = guest_headers['Set-Cookie'].split(';', 1)[0]
+            self.assertIn('HttpOnly', guest_headers['Set-Cookie'])
+            self.assertEqual(request('/api/human/list', cookie=guest_cookie)[0], 200)
+            self.assertEqual(request('/api/human/manual/current', cookie=guest_cookie)[0], 401)
             status, _, headers = request('/api/human/login',
                                          {'name':'helper', 'password':'long-test-password'})
             self.assertEqual(status, 200)
             self.assertIn('Secure', headers['Set-Cookie'])
             cookie = headers['Set-Cookie'].split(';', 1)[0]
             self.assertEqual(request('/api/human/manual/current', cookie=cookie)[0], 200)
-            self.assertEqual(request('/api/human/list', cookie=cookie)[0], 404)
-            self.assertEqual(self.request('/api/import', {'text':ROW})[0], 200)
+            self.assertEqual(json.loads(request('/api/human/manual/stats', cookie=cookie)[1])['completed'], 0)
+            self.assertEqual(request('/api/human/list', cookie=cookie)[0], 200)
+            self.assertEqual(request('/api/state', cookie=cookie)[0], 200)
             self.ledger.set('test@example.com', 'human', '待人机验证')
+            self.ledger.progress('test@example.com', mail='usable')
+            status, body, _ = request('/api/human/claim', {'email':'test@example.com'}, cookie=guest_cookie)
+            self.assertEqual(status, 200)
+            browser_claim = json.loads(body)['claim']
+            self.assertEqual(json.loads(request('/api/human/current', cookie=guest_cookie)[1])['claim']['claim_id'],
+                             browser_claim['claim_id'])
+            self.assertIsNone(json.loads(request('/api/human/current', cookie=cookie)[1])['claim'])
+            self.assertEqual(request('/api/human/frame/'+browser_claim['claim_id'], cookie=guest_cookie)[0], 204)
+            self.assertEqual(request('/api/human/input',
+                                     {'claim_id':browser_claim['claim_id'],
+                                      'command':{'type':'click','x':1,'y':1}}, cookie=cookie)[0], 400)
+            self.assertEqual(request('/api/human/release',
+                                     {'claim_id':browser_claim['claim_id']}, cookie=guest_cookie)[0], 200)
             status, body, _ = request('/api/human/manual/claim', {}, cookie=cookie)
             self.assertEqual(status, 200)
             self.assertNotIn('PRIVATE_MAIL_PASSWORD', body)
             self.assertNotIn('PRIVATE_TOKEN', body)
             claim = json.loads(body)['claim']
+            self.assertEqual(claim['number'], 1)
             self.assertEqual(claim['password'], 'Chilam0827')
-            self.assertEqual(request('/api/human/claim', {}, cookie=cookie)[0], 404)
             status, body, _ = request('/api/human/manual/next',
                                       {'claim_id':claim['claim_id']}, cookie=cookie)
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(body)['completed_email'], 'test@example.com')
+            self.assertEqual(self.service.snapshot()['members'][0]['completed'], 1)
+            self.assertEqual(json.loads(request('/api/human/manual/stats', cookie=cookie)[1])['completed'], 1)
+            self.assertEqual(request('/api/human/logout', {}, cookie=cookie)[0], 200)
+            self.assertEqual(request('/api/human/manual/current', cookie=cookie)[0], 401)
         finally:
             public.shutdown()
             public.server_close()
@@ -130,6 +165,8 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request('/api/import', {'text':ROW})[0], 200)
         self.server.service = Service(self.ledger, demo=True)
         self.assertTrue(self.server.service.snapshot()['rows'][0]['credential_loaded'])
+        self.assertEqual(self.server.service.snapshot()['rows'][0]['number'], 1)
+        self.assertEqual(self.request('/api/queue')[0], 200)
         for path in ('/api/state', '/api/export'):
             status, body, headers = self.request(path)
             self.assertEqual(status, 200)
@@ -159,11 +196,14 @@ class ServerTests(unittest.TestCase):
         for stage, column, expected in (
             ('mail', 'mail_status', 'usable'),
             ('registration', 'registration_status', 'review'),
-            ('activation', 'activation_status', 'review'),
-            ('login', 'login_status', 'success'),
+            ('activation', 'activation_status', 'not_started'),
+            ('login', 'login_status', 'unknown'),
         ):
-            status, _, _ = self.request('/api/check', {'stage':stage,'emails':['test@example.com']})
+            status, body, _ = self.request('/api/check', {'stage':stage,'emails':['test@example.com']})
             self.assertEqual(status, 200)
+            result = json.loads(body)
+            self.assertEqual((result['count'], result['skipped']),
+                             (1, 0) if stage in ('mail', 'registration') else (0, 1))
             deadline = time.monotonic() + 4
             while time.monotonic() < deadline and self.ledger.get('test@example.com')[column] != expected:
                 time.sleep(.03)
@@ -171,6 +211,189 @@ class ServerTests(unittest.TestCase):
         row = self.ledger.get('test@example.com')
         self.assertIsNone(row['submitted_at'])
         self.assertEqual(row['status'], 'queued')
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline and any(
+                self.ledger.job_counts().get(state, 0) for state in ('queued', 'running')):
+            time.sleep(.03)
+        self.assertFalse(any(e['status']=='checking_login' for e in self.service.events))
+
+    def test_check_only_queues_requested_stage_and_skips_unready_accounts(self):
+        second = ROW.replace('test@example.com', 'other@example.com')
+        self.request('/api/import', {'text': ROW + '\n' + second})
+        self.ledger.progress('test@example.com', mail='usable', registration='confirmed',
+                             activation='activated')
+        status, body, _ = self.request('/api/check',
+            {'stage':'login','emails':['test@example.com','other@example.com']})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body),
+                         {'ok':True, 'count':1, 'skipped':1, 'already_confirmed':0})
+        jobs = self.ledger.db.execute('SELECT email,kind FROM jobs').fetchall()
+        self.assertEqual([(row['email'], row['kind']) for row in jobs],
+                         [('test@example.com', 'login')])
+        self.assertEqual(self.ledger.get('other@example.com')['login_status'], 'unknown')
+
+    def test_activation_check_uses_saved_confirmation_without_browser_job(self):
+        self.request('/api/import', {'text':ROW})
+        email = 'test@example.com'
+        self.ledger.set(email, 'review', submitted_at=now(), verified_by='user')
+        self.ledger.progress(email, mail='usable', registration='existing',
+                             activation='activated')
+        status, body, _ = self.request('/api/check',
+            {'stage':'activation','emails':[email]})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body),
+                         {'ok':True, 'count':0, 'skipped':0, 'already_confirmed':1})
+        row = self.ledger.get(email)
+        self.assertEqual((row['status'], row['registration_status'], row['followup_status']),
+                         ('success', 'confirmed', 'todo'))
+        self.assertIsNone(self.ledger.db.execute(
+            "SELECT 1 FROM jobs WHERE kind='activation'").fetchone())
+
+    def test_queued_check_is_removed_if_saved_prerequisites_are_incomplete(self):
+        self.request('/api/import', {'text':ROW})
+        self.ledger.enqueue_job('test@example.com', 'login')
+        self.service.jobs_wake.set()
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline and self.ledger.db.execute(
+                "SELECT 1 FROM jobs WHERE kind='login'").fetchone():
+            time.sleep(.03)
+        self.assertIsNone(self.ledger.db.execute(
+            "SELECT 1 FROM jobs WHERE kind='login'").fetchone())
+        self.assertEqual(self.ledger.job_counts().get('review', 0), 0)
+
+    def test_login_check_waits_for_confirmed_activation(self):
+        self.request('/api/import', {'text':ROW})
+        self.ledger.progress('test@example.com', mail='usable', registration='confirmed',
+                             activation='activated')
+        self.assertEqual(self.request('/api/check',
+            {'stage':'login','emails':['test@example.com']})[0], 200)
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline and self.ledger.get('test@example.com')['login_status'] != 'success':
+            time.sleep(.03)
+        self.assertEqual(self.ledger.get('test@example.com')['login_status'], 'success')
+        messages = [event['message'] for event in self.service.events
+                    if event['email'] == 'test@example.com']
+        self.assertTrue(any('正在填写邮箱和密码' in message for message in messages))
+        self.assertTrue(any('正在判断 TVB 页面结果' in message for message in messages))
+
+    def test_interrupted_login_check_resets_status_and_keeps_review_result(self):
+        self.request('/api/import', {'text':ROW})
+        email = 'test@example.com'
+        self.ledger.progress(email, mail='usable', registration='confirmed', activation='activated')
+
+        def interrupted_check(engine, accounts, stage, password, interval=0):
+            self.assertEqual(stage, 'login')
+            self.ledger.progress(email, login='checking')
+            engine.runtime_error = True
+
+        with patch('app.Engine.check', autospec=True, side_effect=interrupted_check):
+            self.ledger.enqueue_job(email, 'login')
+            self.service.jobs_wake.set()
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline and self.ledger.get(email)['login_status'] != 'review':
+                time.sleep(.03)
+        row = self.ledger.get(email)
+        self.assertEqual(row['login_status'], 'review')
+        self.assertIn('登录检查中断', row['note'])
+        self.assertEqual(self.ledger.job_counts().get('review'), 1)
+
+    def test_activation_mail_timeout_returns_to_registration_queue(self):
+        self.request('/api/import', {'text':ROW})
+        email = 'test@example.com'
+        old = (datetime.now(timezone(timedelta(hours=8))) - timedelta(hours=1)).isoformat()
+        with self.ledger.lock, self.ledger.db:
+            self.ledger.db.execute('''UPDATE tasks SET status='awaiting_email',mail_status='usable',
+                registration_status='confirmed',activation_status='awaiting_email',submitted_at=?
+                WHERE email=?''', (old, email))
+        with patch('app.Engine.check'):
+            self.ledger.enqueue_job(email, 'activation')
+            self.service.jobs_wake.set()
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline and self.ledger.get(email)['status'] != 'human':
+                time.sleep(.03)
+        row = self.ledger.get(email)
+        self.assertEqual(row['status'], 'human')
+        self.assertEqual(row['registration_status'], 'form_ready')
+        self.assertIsNone(row['submitted_at'])
+        self.assertEqual(len(self.ledger.human_candidates()), 1)
+
+    def test_unconfirmed_opened_activation_link_stays_in_retry_queue(self):
+        self.request('/api/import', {'text':ROW})
+        email = 'test@example.com'
+        stamp = datetime.now(timezone(timedelta(hours=8))).isoformat()
+        with self.ledger.lock, self.ledger.db:
+            self.ledger.db.execute('''UPDATE tasks SET status='awaiting_email',mail_status='usable',
+                registration_status='confirmed',activation_status='awaiting_email',submitted_at=?
+                WHERE email=?''', (stamp, email))
+
+        def interrupted_check(engine, accounts, stage, password, interval=0):
+            self.assertEqual(stage, 'activation')
+            self.ledger.progress(email, activation='link_opened')
+            engine.runtime_error = True
+
+        with patch('app.Engine.check', autospec=True, side_effect=interrupted_check):
+            self.ledger.enqueue_job(email, 'activation')
+            self.service.jobs_wake.set()
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                job = self.ledger.db.execute("SELECT state,attempts,run_after FROM jobs WHERE kind='activation'").fetchone()
+                if job['state'] == 'queued' and job['attempts'] == 1:
+                    break
+                time.sleep(.03)
+        self.assertEqual(job['state'], 'queued')
+        self.assertGreater(job['run_after'], time.time() + 20)
+        self.assertEqual(self.ledger.get(email)['activation_status'], 'link_opened')
+        self.assertEqual(self.ledger.queue_snapshot()['waiting'][0]['number'], 1)
+
+    def test_old_opened_activation_link_requires_review_without_reopening(self):
+        self.request('/api/import', {'text':ROW})
+        email = 'test@example.com'
+        old = (datetime.now(timezone(timedelta(hours=8))) - timedelta(hours=1)).isoformat()
+        with self.ledger.lock, self.ledger.db:
+            self.ledger.db.execute('''UPDATE tasks SET status='awaiting_email',mail_status='usable',
+                registration_status='confirmed',activation_status='link_opened',submitted_at=?
+                WHERE email=?''', (old, email))
+        with patch('app.Engine.check') as check:
+            self.ledger.enqueue_job(email, 'activation')
+            self.service.jobs_wake.set()
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline and self.ledger.get(email)['activation_status'] != 'review':
+                time.sleep(.03)
+            check.assert_not_called()
+        self.assertEqual(self.ledger.get(email)['activation_status'], 'review')
+        self.assertEqual(self.ledger.queue_snapshot()['waiting_count'], 0)
+
+    def test_explicit_manual_activation_confirmation_updates_account(self):
+        self.request('/api/import', {'text':ROW})
+        email = 'test@example.com'
+        stamp = datetime.now(timezone(timedelta(hours=8))).isoformat()
+        with self.ledger.lock, self.ledger.db:
+            self.ledger.db.execute('''UPDATE tasks SET status='awaiting_email',mail_status='usable',
+                registration_status='confirmed',activation_status='awaiting_email',submitted_at=?
+                WHERE email=?''', (stamp, email))
+        payload = {'action':'confirm_activation','emails':[email]}
+        self.assertEqual(self.request('/api/action', payload)[0], 400)
+        payload['confirmed'] = True
+        status, body, _ = self.request('/api/action', payload)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)['count'], 1)
+        row = self.ledger.get(email)
+        self.assertEqual((row['status'], row['activation_status'], row['verified_by']),
+                         ('success', 'activated', 'user'))
+
+    def test_running_queue_shows_automatic_activation_step(self):
+        self.request('/api/import', {'text':ROW})
+        email = 'test@example.com'
+        with self.ledger.lock, self.ledger.db:
+            self.ledger.db.execute("INSERT INTO jobs(email,kind,state,run_after) VALUES(?,'activation','running',?)",
+                                   (email, time.time()))
+        self.service.background_engine = Mock(current=email, activity='激活链接已打开，正在验证激活结果。')
+        try:
+            queue = self.service.queue_snapshot()
+            self.assertEqual(queue['running'][0]['number'], 1)
+            self.assertIn('正在验证激活结果', queue['running'][0]['detail'])
+        finally:
+            self.service.background_engine = None
 
     def test_delivery_link_import_deduplicates_and_does_not_expose_link(self):
         url = 'https://mai.91kami.com/cpd/' + 'a' * 32 + '.aspx'
@@ -208,6 +431,33 @@ class ServerTests(unittest.TestCase):
                                                     require_attached=True)
             self.assertNotIn('PRIVATE_TOKEN', body)
         self.assertEqual(self.request('/api/open-mail', {'email':'missing@example.com'})[0], 400)
+
+    def test_open_mail_starts_control_browser_when_server_used_no_open(self):
+        self.request('/api/import', {'text':ROW})
+        self.service.demo = False
+        process, profile = Mock(), Mock()
+        endpoint = 'http://127.0.0.1:12345'
+        with patch('app.launch_control_browser', return_value=(process, profile, endpoint)) as launch:
+            with patch('app.BrowserRuntime') as browser_runtime:
+                runtime = browser_runtime.return_value.__enter__.return_value
+                runtime.context.pages = []
+                status, _, _ = self.request('/api/open-mail', {'email':'test@example.com'})
+                self.assertEqual(status, 200)
+                launch.assert_called_once_with(self.service.dashboard_url)
+                browser_runtime.assert_called_once_with(self.service.dashboard_url, endpoint,
+                                                        require_attached=True)
+                runtime.task.return_value.open_mailbox.assert_called_once()
+        self.assertEqual(self.service.cdp_endpoint, endpoint)
+
+    def test_open_mail_reports_browser_start_failure_without_command_prompt(self):
+        self.request('/api/import', {'text':ROW})
+        self.service.demo = False
+        with patch('app.launch_control_browser', return_value=(None, None, None)):
+            status, body, _ = self.request('/api/open-mail', {'email':'test@example.com'})
+        self.assertEqual(status, 400)
+        self.assertIn('无法打开任务浏览器', body)
+        self.assertNotIn('start.command', body)
+        self.assertFalse(self.service.mail_opening)
 
     def test_failed_mailbox_open_keeps_mail_page_and_reports_stage(self):
         self.request('/api/import', {'text':ROW})
@@ -268,6 +518,7 @@ class ServerTests(unittest.TestCase):
         self.request('/api/import', {'text':ROW + '\n' + second})
         for email in ('test@example.com','second@example.com'):
             self.ledger.set(email, 'human', '待人机验证')
+            self.ledger.progress(email, mail='usable')
         self.assertEqual(self.request('/api/operators', {'name':'alice','password':'long-test-password-one'})[0], 200)
         self.assertEqual(self.request('/api/operators', {'name':'bob','password':'long-test-password-two'})[0], 200)
         cookies = {}
@@ -308,7 +559,7 @@ class ServerTests(unittest.TestCase):
             time.sleep(.03)
         self.assertEqual(self.ledger.get(claims['alice']['email'])['status'], 'success')
         self.assertEqual(self.ledger.get(claims['bob']['email'])['status'], 'authenticating')
-        self.assertEqual(self.request('/api/state', token=False, headers={'Cookie':cookies['alice']})[0], 403)
+        self.assertEqual(self.request('/api/state', token=False, headers={'Cookie':cookies['alice']})[0], 200)
 
     def test_human_link_queues_behind_active_account(self):
         second = ROW.replace('test@example.com', 'second@example.com')

@@ -65,7 +65,7 @@ async function claimLinkedAccount() {
 }
 
 function renderWork() {
-  $('operator-label').textContent=`操作员：${owner}`;
+  $('operator-label').textContent='无需登录 · 当前浏览器独立领取';
   $('work-title').textContent=claim ? '正在验证' : '待验证列表';
   $('work-message').textContent=claim ? '请完成当前账号，或将它放回列表。' :
     listAvailable ? '点击一个账号进入验证页面；同一账号不会同时分配给两人。' :
@@ -74,7 +74,7 @@ function renderWork() {
   $('task-list').hidden=!!claim;
   $('refresh').hidden=!!claim;
   if (claim) {
-    $('claim-email').textContent=claim.email;
+    $('claim-email').textContent=`#${claim.number} · ${claim.email}`;
     $('deadline').textContent=countdown(claim.deadline);
     $('session-link').href=`/human/session/${encodeURIComponent(claim.claim_id)}`;
   }
@@ -91,7 +91,7 @@ function renderWork() {
   }
   for (const item of tasks) {
     const row=document.createElement('div'); row.className='task-item';
-    const label=document.createElement('span'); label.textContent=item.email;
+    const label=document.createElement('span'); label.textContent=`#${item.number} · ${item.email}`;
     const button=document.createElement('button'); button.type='button';
     button.textContent='进入验证';
     button.addEventListener('click',()=>claimSelected(item.email,button));
@@ -113,23 +113,13 @@ async function refreshList() {
 
 async function initPortal() {
   try {
-    owner=(await request('/api/human/me')).name;
+    owner=(await request('/api/human/guest',{})).name;
     $('work-panel').hidden=false;
     await refreshList();
     await claimLinkedAccount();
   } catch (error) {
-    if (error.status===401) $('login-panel').hidden=false;
-    else showError('服务暂不可用，Mac 服务或 Cloudflare Tunnel 尚未连接。请稍后刷新页面。');
+    showError('服务暂不可用，Mac 服务或 Cloudflare Tunnel 尚未连接。请稍后刷新页面。');
   }
-  $('login-form').addEventListener('submit', async e => {
-    e.preventDefault();
-    try {
-      await request('/api/human/login',{name:$('operator-name').value.trim(),password:$('operator-password').value});
-      $('operator-password').value=''; $('login-panel').hidden=true;
-      owner=(await request('/api/human/me')).name;
-      $('work-panel').hidden=false; await refreshList(); await claimLinkedAccount();
-    } catch (error) { showError(error.message); }
-  });
   $('refresh').addEventListener('click',async()=>{
     try { await refreshList(); } catch(error) { showError(error.message); }
   });
@@ -138,12 +128,17 @@ async function initPortal() {
     try { await request('/api/human/release',{claim_id:claim.claim_id}); setClaim(null); await refreshList(); }
     catch(error) { showError(error.message); }
   });
-  $('logout').addEventListener('click',async()=>{
-    await request('/api/human/logout',{}); location.href='/human';
-  });
   setInterval(async()=>{
     if (!owner) return;
-    try { await refreshList(); } catch (_) {}
+    try { await refreshList(); }
+    catch (error) {
+      if (error.status===401) {
+        try {
+          owner=(await request('/api/human/guest',{})).name;
+          await refreshList();
+        } catch (_) {}
+      }
+    }
   },5000);
 }
 
@@ -261,7 +256,7 @@ async function initViewer() {
       $('screen-wrap').hidden=false;
       $('view-controls').hidden=false;
       $('viewer-hint').hidden=false;
-      $('viewer-email').textContent=claim.email;
+      $('viewer-email').textContent=`#${claim.number} · ${claim.email}`;
       $('viewer-deadline').textContent=countdown(claim.deadline);
       $('viewer-status').textContent=claim.phase==='submitting' ? '正在提交注册，请勿重复操作。' :
         claim.session.state==='ready' ? '请完成画面中的人机验证。' : '正在准备认证页面……';
@@ -269,7 +264,7 @@ async function initViewer() {
       if (!frameTimer) await refreshFrame();
     } catch (error) {
       if (error.status===401) {
-        $('viewer-status').textContent='请先返回列表，在同一浏览器登录并领取账号。';
+        $('viewer-status').textContent='验证会话已失效，请返回列表重新领取账号。';
         $('screen-wrap').hidden=true;
         $('view-controls').hidden=true;
         $('viewer-hint').hidden=true;

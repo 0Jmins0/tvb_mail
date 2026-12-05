@@ -1,5 +1,6 @@
 """Visible-browser workflow. Captchas are left to the user; no bypass or stealth."""
 import re
+import random
 import threading
 import time
 from datetime import datetime
@@ -10,6 +11,7 @@ from core import LABELS, TZ, links_in, new_link, now
 MAIL_URL = 'https://app.wyx66.com/'
 REGISTER_URL = 'https://id.tvb.com/tc/registration?appType=tvbcom'
 LOGIN_URL = 'https://id.tvb.com/tc/login?appType=tvbcom'
+REGISTRATION_ACTION_DELAY = (2, 4)
 
 
 class TaskIssue(Exception):
@@ -240,15 +242,26 @@ class BrowserTask:
             if not self.mail.is_closed():
                 self.mail.bring_to_front()
 
-    def fill_registration(self, password):
+    def fill_registration(self, password, paced=False):
         self.control.checkpoint()
+        # Spread page navigation and form writes across concurrent verification sessions.
+        def pause():
+            if paced:
+                self.control.sleep(random.uniform(*REGISTRATION_ACTION_DELAY), self.tvb)
+
+        pause()
         self.tvb.goto(REGISTER_URL, wait_until='domcontentloaded')
         guard(self.tvb)
+        pause()
         self.tvb.locator('#loginEmail').fill(self.account.email)
+        pause()
         self.tvb.locator('#loginNewpw').fill(password)
+        pause()
         self.tvb.locator('#loginConfirmpw').fill(password)
         # The local user explicitly acknowledges these terms for the batch in the GUI.
+        pause()
         self.tvb.locator('#readTC').check()
+        pause()
         self.tvb.locator('#acceptPromo').check()
         self.tvb.bring_to_front()
 
@@ -291,10 +304,12 @@ class BrowserTask:
             self.control.sleep(15, self.mail)
         raise TaskIssue('等待新激活邮件超时；保留待激活记录，可稍后继续激活。')
 
-    def activate(self, link):
+    def activate(self, link, on_open=None):
         self.control.checkpoint(self.tvb)
         self.tvb.goto(link, wait_until='domcontentloaded')
         self.tvb.bring_to_front()
+        if on_open:
+            on_open()
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             self.control.checkpoint(self.tvb)
@@ -308,10 +323,12 @@ class BrowserTask:
             self.control.sleep(.5, self.tvb)
         return False
 
-    def check_login(self, password):
+    def check_login(self, password, on_step=None):
         self.control.checkpoint(self.tvb)
         self.tvb.goto(LOGIN_URL, wait_until='domcontentloaded')
         guard(self.tvb)
+        if on_step:
+            on_step('登录页已打开，正在填写邮箱和密码。')
         self.tvb.locator('#loginEmail').fill(self.account.email)
         self.tvb.locator('#loginPassword').fill(password)
         auto_login = self.tvb.locator('#autoLogin')
@@ -319,12 +336,27 @@ class BrowserTask:
             auto_login.uncheck()
         self.tvb.bring_to_front()
         self.tvb.locator('#login_submit').click()
+        if on_step:
+            on_step('已提交登录，正在判断 TVB 页面结果。')
         for _ in range(20):
             self.control.checkpoint(self.tvb)
+            destination = urlsplit(self.tvb.url)
+            if (destination.scheme == 'https' and destination.hostname == 'id.tvb.com'
+                    and destination.path.rstrip('/') == '/tc/loginSuccess'):
+                if on_step:
+                    on_step('已跳转到 TVB 登录成功页，确认登录成功。')
+                return True
             body = guard(self.tvb)
             if re.search(r'密碼輸入不正確|密码.*不正确|incorrect password|帳號或密碼.*錯誤', body, re.I):
                 raise TaskIssue('TVB 拒绝登录密码；未自动重试。')
-            if urlsplit(self.tvb.url).hostname in ('id.tvb.com', 'www.tvb.com'):
+            # TVB's tvbcom flow returns to the main site after accepting login.
+            # The destination need not display the email or a logout control.
+            destination = urlsplit(self.tvb.url)
+            if destination.scheme == 'https' and destination.hostname in ('tvb.com', 'www.tvb.com'):
+                if on_step:
+                    on_step('已跳转到 TVB 页面，确认登录成功。')
+                return True
+            if destination.hostname in ('id.tvb.com', 'www.tvb.com'):
                 logout = self.tvb.get_by_role('link', name=re.compile(r'^(登出|退出登入|Log\s*out|Sign\s*out)$', re.I))
                 button = self.tvb.get_by_role('button', name=re.compile(r'^(登出|退出登入|Log\s*out|Sign\s*out)$', re.I))
                 if self.account.email.lower() in body.lower() and any(
@@ -340,6 +372,7 @@ class Engine:
         self.control = Control()
         self.current = None
         self.activity = ''
+        self.runtime_error = False
 
     def announce(self, email, status, message):
         self.activity = message
@@ -365,8 +398,9 @@ class Engine:
                         if stage == 'login':
                             self.ledger.progress(account.email, login='checking')
                             self.announce(account.email, 'checking_login', '正在打开 TVB 登录页并检查登录结果。')
-                            confirmed = task.check_login(password)
-                            value, note = ('success', 'TVB 页面显示匹配邮箱及登出控件。') if confirmed else (
+                            confirmed = task.check_login(password, on_step=lambda message:
+                                                         self.announce(account.email, 'checking_login', message))
+                            value, note = ('success', '登录后进入 TVB 成功页、主站，或页面显示匹配邮箱及登出控件。') if confirmed else (
                                 'review', '登录页面未能明确确认结果，请人工核对。')
                             self.ledger.progress(account.email, login=value)
                         else:
@@ -393,24 +427,30 @@ class Engine:
                             else:
                                 row = self.ledger.get(account.email)
                                 if row['activation_status'] in ('activated', 'verified'):
+                                    self.ledger.ensure_activated_status(account.email)
                                     note = '此前已确认激活，未重复打开链接。'
                                 elif not row['submitted_at']:
                                     self.ledger.progress(account.email, activation='review')
                                     note = '缺少精确提交时间，无法安全匹配激活邮件。'
                                 else:
                                     link = task.wait_link(set(), row['submitted_at'], 30)
-                                    self.ledger.progress(account.email, activation='link_opened')
-                                    self.announce(account.email, 'activating', '已找到激活邮件，正在打开激活链接。')
-                                    confirmed = task.activate(link)
-                                    if confirmed:
+                                    self.ledger.progress(account.email, activation='link_found')
+                                    self.announce(account.email, 'activation_link_found',
+                                                  '已收到激活邮件，正在点击激活链接。')
+
+                                    def opened():
+                                        self.ledger.progress(account.email, activation='link_opened')
+                                        self.announce(account.email, 'activation_verifying',
+                                                      '激活链接已打开，正在验证激活结果。')
+
+                                    if task.activate(link, on_open=opened):
                                         self.ledger.progress(account.email, activation='activated')
                                         self.ledger.set_followup([account.email], 'todo', '')
-                                        self.ledger.set(account.email, 'success', '激活页面显示成功；未执行登录。',
-                                                        verified_by='browser')
+                                        self.ledger.set(account.email, 'success',
+                                                        '激活页面显示成功；未执行登录。', verified_by='browser')
                                         note = '激活页面显示成功。'
                                     else:
-                                        self.ledger.progress(account.email, activation='review')
-                                        note = '激活页面未明确显示成功，请人工核对。'
+                                        note = '激活页面未明确显示成功，后台稍后复查；也可人工核对。'
                         self.ledger.note(account.email, note)
                         self.announce(account.email, 'checked', f'{stage_name[stage]}检查完成：{note}')
                     except TaskIssue as exc:
@@ -464,7 +504,7 @@ class Engine:
                 try:
                     self.update(account.email, 'human', '正在打开此账号的 TVB 注册页，请完成人机验证。')
                     task = runtime.task(account, self.control)
-                    task.fill_registration(password)
+                    task.fill_registration(password, paced=True)
                     self.announce(account.email, 'human', '等待人工完成人机验证；完成后自动提交一次注册。')
                     deadline = time.monotonic() + timeout
                     while not task.captcha_ready():
@@ -519,7 +559,9 @@ class Engine:
                     row = self.ledger.get(account.email)
                     if mode == 'new' and (row['submitted_at'] or row['status'] not in ('queued', 'failed', 'stopped')):
                         continue
-                    if mode == 'activation' and (not row['submitted_at'] or row['status'] not in ('awaiting_email', 'review')):
+                    if mode == 'activation' and (not row['submitted_at'] or row['status'] not in ('awaiting_email', 'review')
+                                                 or row['mail_status'] != 'usable'
+                                                 or row['registration_status'] != 'confirmed'):
                         continue
                     task, phase, waiting_human = None, 'checking', False
                     try:
@@ -556,9 +598,15 @@ class Engine:
                         link = task.wait_link(old, stamp, timeout)
                         self.ledger.progress(account.email, registration='confirmed')
                         phase = 'activating'
-                        self.update(account.email, phase, '已找到对应激活邮件，正在打开激活链接。')
-                        confirmed = task.activate(link)
-                        self.ledger.progress(account.email, activation='link_opened')
+                        self.ledger.progress(account.email, activation='link_found')
+                        self.update(account.email, phase, '已找到对应激活邮件，正在点击激活链接。')
+
+                        def opened():
+                            self.ledger.progress(account.email, activation='link_opened')
+                            self.announce(account.email, 'activation_verifying',
+                                          '激活链接已打开，正在验证激活结果。')
+
+                        confirmed = task.activate(link, on_open=opened)
                         if confirmed:
                             source = getattr(runtime, 'verification_source', 'browser')
                             note = '演示模拟完成，不代表真实注册成功。' if source == 'demo' else '激活页面显示成功；未执行登录。'
@@ -593,6 +641,9 @@ class Engine:
                             self.ledger.progress(account.email, activation='review')
                         elif current['submitted_at'] and phase == 'awaiting_email':
                             self.ledger.progress(account.email, activation='awaiting_email')
+                            if ('等待新激活邮件超时' in str(exc)
+                                    and current['registration_status'] == 'confirmed'):
+                                self.ledger.enqueue_job(account.email, 'activation')
                         elif not current['submitted_at']:
                             self.ledger.progress(account.email, registration='failed')
                         self.update(account.email, status, str(exc))
@@ -661,7 +712,7 @@ class DemoTask:
         self.control.sleep(.2)
         return set(), False
 
-    def fill_registration(self, password):
+    def fill_registration(self, password, paced=False):
         self.control.sleep(.2)
 
     def captcha_ready(self):
@@ -675,10 +726,16 @@ class DemoTask:
         self.control.sleep(.2)
         return 'https://id.tvb.com/tc/email/verify/DEMO_ONLY'
 
-    def activate(self, link):
+    def activate(self, link, on_open=None):
+        if on_open:
+            on_open()
         self.control.sleep(.2)
         return True
 
-    def check_login(self, password):
+    def check_login(self, password, on_step=None):
+        if on_step:
+            on_step('登录页已打开，正在填写邮箱和密码。')
         self.control.sleep(.2)
+        if on_step:
+            on_step('已提交登录，正在判断 TVB 页面结果。')
         return True

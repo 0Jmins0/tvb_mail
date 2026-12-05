@@ -4,6 +4,8 @@ import re
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
+from core import MAX_ACCOUNTS
+
 
 def delivery_page_url(value):
     """Accept either the direct .aspx link or the site's redirected detail URL."""
@@ -49,8 +51,8 @@ def fetch_delivery_text(url, cdp_endpoint=None, dashboard_url=None):
     )
     try:
         with urlopen(request, timeout=15) as response:
-            raw = response.read(15_000_001)
-        if len(raw) > 15_000_000:
+            raw = response.read(30_000_001)
+        if len(raw) > 30_000_000:
             raise ValueError
         result = json.loads(raw)
         if result.get('IsSuccess') is not True:
@@ -65,7 +67,7 @@ def fetch_delivery_text(url, cdp_endpoint=None, dashboard_url=None):
                 if not isinstance(row, str) or not row.strip():
                     raise ValueError
                 rows.append(row.strip())
-                if len(rows) > 5000:
+                if len(rows) > MAX_ACCOUNTS:
                     raise ValueError
         if not rows:
             raise ValueError

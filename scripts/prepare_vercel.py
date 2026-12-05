@@ -1,4 +1,4 @@
-"""Build a Vercel site containing only the operator manual-registration UI."""
+"""Build the Vercel dashboard and manual registration UI."""
 
 import argparse
 import json
@@ -9,7 +9,9 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 SITE = ROOT / 'vercel-human'
-ASSETS = ('manual.html', 'manual.js', 'manual.css', 'human.css')
+ASSETS = ('index.html', 'app.js', 'style.css', 'lifecycle.css',
+          'manual.html', 'manual.js', 'manual.css',
+          'human.html', 'human-session.html', 'human.js', 'human.css')
 
 
 def https_origin(value):
@@ -32,15 +34,12 @@ def prepare(tunnel_origin):
         '$schema': 'https://openapi.vercel.sh/vercel.json',
         'framework': None,
         'outputDirectory': 'public',
-        'redirects': [
-            {'source': '/', 'destination': '/manual', 'permanent': False},
-            {'source': '/human', 'destination': '/manual', 'permanent': False},
-            {'source': '/human/session/:id', 'destination': '/manual', 'permanent': False},
-        ],
         'rewrites': [
             {'source': '/manual', 'destination': '/manual.html'},
-            {'source': '/api/human/:path*',
-             'destination': tunnel_origin + '/api/human/:path*'},
+            {'source': '/human', 'destination': '/human.html'},
+            {'source': '/human/session/:id', 'destination': '/human-session.html'},
+            {'source': '/api/:path*',
+             'destination': tunnel_origin + '/api/:path*'},
         ],
     }
     (SITE / 'vercel.json').write_text(json.dumps(config, ensure_ascii=False, indent=2) + '\n')

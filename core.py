@@ -17,7 +17,8 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 TZ = timezone(timedelta(hours=8))
-MAX_ACCOUNTS = 5000
+MAX_ACCOUNTS = 10000
+MAX_IMPORT_BYTES = 25_000_000
 LABELS = {
     'queued': '等待处理', 'checking': '检查邮箱', 'filling': '填写注册',
     'human': '待人机验证', 'authenticating': '正在认证', 'submitting': '正在提交', 'awaiting_email': '等待激活邮件',
@@ -35,15 +36,17 @@ REG_LABELS = {
     'review': '未检查', 'failed': '未检查',
 }
 ACT_LABELS = {
-    'not_started': '未检查', 'awaiting_email': '未激活', 'link_opened': '未激活',
-    'verified': '已激活', 'activated': '已激活', 'review': '未检查', 'failed': '未检查',
+    'not_started': '无邮件', 'awaiting_email': '无邮件',
+    'link_found': '待点击', 'link_opened': '待点击',
+    'verified': '已激活', 'activated': '已激活',
+    'review': '无邮件', 'failed': '无邮件',
 }
 LOGIN_LABELS = {
     'unknown': '未检查', 'checking': '待检查', 'success': '登录正常',
     'review': '待检查', 'failed': '待检查',
 }
 FOLLOWUP_LABELS = {
-    'none': '无', 'todo': '待人工处理', 'done': '人工已完成', 'skipped': '已跳过',
+    'none': '无', 'todo': '待投票', 'done': '已投票', 'skipped': '已跳过',
 }
 
 
@@ -63,8 +66,8 @@ class Account:
 
 
 def parse_accounts(text):
-    if not isinstance(text, str) or len(text.encode('utf-8')) > 12_000_000:
-        raise ValueError('导入文本过大，单次上限 12 MB。')
+    if not isinstance(text, str) or len(text.encode('utf-8')) > MAX_IMPORT_BYTES:
+        raise ValueError('导入文本过大，单次上限 25 MB。')
     result, seen, duplicates = [], set(), 0
     for number, line in enumerate(text.lstrip('\ufeff').splitlines(), 1):
         line = line.strip()
@@ -185,6 +188,8 @@ class Ledger:
             kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued',
             run_after REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
             UNIQUE(email,kind))''')
+        self.db.execute('CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)')
+        self.db.execute('CREATE INDEX IF NOT EXISTS idx_jobs_state_run ON jobs(state,run_after)')
         columns = {row['name'] for row in self.db.execute('PRAGMA table_info(tasks)')}
         migrations = {
             'mail_status': "TEXT NOT NULL DEFAULT 'unknown'",
@@ -209,6 +214,9 @@ class Ledger:
                 email NOT IN (SELECT email FROM human_claims WHERE mode='manual')""")
             self.db.execute("DELETE FROM human_claims WHERE mode='browser'")
             self.db.execute("UPDATE jobs SET state='review' WHERE state='running'")
+            self.db.execute("""UPDATE tasks SET login_status='review',
+                note='上次登录检查中断；可重新提交检查。',updated_at=?
+                WHERE login_status='checking'""", (now(),))
             self.db.execute("UPDATE tasks SET status='review', note='上次操作中断；先核对网站，未自动重试。' WHERE status IN ('submitting','activating','login_check')")
             self.db.execute("UPDATE tasks SET status='review', note='上次继续激活时中断；保留原提交时间，未重新注册。' WHERE status IN ('checking','filling','human') AND submitted_at IS NOT NULL")
             self.db.execute("UPDATE tasks SET status='queued', note='可重新检查邮箱。' WHERE status IN ('checking','filling') AND submitted_at IS NULL")
@@ -224,6 +232,13 @@ class Ledger:
                 WHERE registration_status='submitted' AND
                 (status IN ('awaiting_email','success')
                  OR activation_status IN ('activated','verified'))""")
+            self.db.execute("""INSERT INTO jobs(email,kind,state,run_after)
+                SELECT email,'activation','queued',? FROM tasks
+                WHERE status='awaiting_email' AND registration_status='confirmed'
+                  AND activation_status IN ('awaiting_email','link_found','link_opened') AND submitted_at IS NOT NULL
+                ON CONFLICT(email,kind) DO UPDATE SET state='queued',run_after=excluded.run_after
+                WHERE jobs.state IN ('done','review')""",
+                (time.time(),))
 
     def add(self, accounts):
         with self.lock, self.db:
@@ -277,11 +292,11 @@ class Ledger:
 
     def rows(self):
         with self.lock:
-            return [dict(r) for r in self.db.execute('SELECT * FROM tasks ORDER BY rowid')]
+            return [dict(r) for r in self.db.execute('SELECT rowid AS number,* FROM tasks ORDER BY rowid')]
 
     def get(self, email):
         with self.lock:
-            r = self.db.execute('SELECT * FROM tasks WHERE email=?', (email,)).fetchone()
+            r = self.db.execute('SELECT rowid AS number,* FROM tasks WHERE email=?', (email,)).fetchone()
             return dict(r) if r else None
 
     def set(self, email, status, note='', submitted_at=None, verified_by=''):
@@ -319,24 +334,83 @@ class Ledger:
 
     def set_followup(self, emails, status, note=''):
         if status not in FOLLOWUP_LABELS:
-            raise ValueError('未知后续任务状态。')
+            raise ValueError('未知投票任务状态。')
         note = str(note or '').strip()
         if len(note) > 500:
-            raise ValueError('后续任务备注最多 500 字。')
+            raise ValueError('投票备注最多 500 字。')
         normalized = [str(email).strip().lower() for email in emails if str(email).strip()]
         if not normalized or len(normalized) > MAX_ACCOUNTS:
-            raise ValueError('请选择 1–5,000 个账号。')
+            raise ValueError('请选择 1–10,000 个账号。')
         with self.lock, self.db:
-            placeholders = ','.join('?' for _ in normalized)
-            eligible = {row['email'].lower() for row in self.db.execute(
-                f"SELECT email FROM tasks WHERE lower(email) IN ({placeholders}) AND activation_status IN ('activated','verified')",
-                normalized)}
+            eligible = set()
+            for start in range(0, len(normalized), 500):
+                batch = normalized[start:start+500]
+                placeholders = ','.join('?' for _ in batch)
+                eligible.update(row['email'].lower() for row in self.db.execute(
+                    f"SELECT email FROM tasks WHERE lower(email) IN ({placeholders}) AND activation_status IN ('activated','verified')",
+                    batch))
             if len(eligible) != len(set(normalized)):
-                raise ValueError('只有已激活的账号可以设置后续人工任务。')
-            self.db.execute(
-                f"UPDATE tasks SET followup_status=?, followup_note=?, updated_at=? WHERE lower(email) IN ({placeholders})",
-                (status, note, now(), *normalized))
-        return len(eligible)
+                raise ValueError('只有已激活的账号可以设置投票任务。')
+            stamp = now()
+            for start in range(0, len(normalized), 500):
+                batch = normalized[start:start+500]
+                placeholders = ','.join('?' for _ in batch)
+                self.db.execute(
+                    f"UPDATE tasks SET followup_status=?, followup_note=?, updated_at=? WHERE lower(email) IN ({placeholders})",
+                    (status, note, stamp, *batch))
+            return len(eligible)
+
+    def confirm_manual_activation(self, emails):
+        """Record an explicit user confirmation and cancel pending activation checks."""
+        if not isinstance(emails, list) or not emails or len(emails) > MAX_ACCOUNTS or not all(
+                isinstance(email, str) and email.strip() for email in emails):
+            raise ValueError('请选择需要确认激活的邮箱。')
+        normalized = list(dict.fromkeys(email.strip().lower() for email in emails))
+        with self.lock, self.db:
+            rows = []
+            for email in normalized:
+                row = self.db.execute('''SELECT email,registration_status,activation_status,submitted_at
+                    FROM tasks WHERE email=?''', (email,)).fetchone()
+                if not row:
+                    raise ValueError('账号不存在。')
+                completed_at = None
+                has_opened_link = (bool(row['submitted_at'])
+                                   and row['activation_status'] in ('link_found', 'link_opened'))
+                if ((row['registration_status'] != 'confirmed' or not row['submitted_at'])
+                        and not has_opened_link):
+                    completion = self.db.execute('''SELECT completed_at FROM manual_completions
+                        WHERE email=? ORDER BY completed_at DESC LIMIT 1''', (email,)).fetchone()
+                    if not completion:
+                        raise ValueError('只能确认已提交并完成注册的账号。')
+                    completed_at = completion['completed_at']
+                if self.db.execute('SELECT 1 FROM human_claims WHERE email=?', (email,)).fetchone():
+                    raise ValueError('该账号正在由成员处理，请稍后再确认。')
+                if self.db.execute("SELECT 1 FROM jobs WHERE email=? AND kind='activation' AND state='running'",
+                                   (email,)).fetchone():
+                    raise ValueError('该账号正在检查激活，请稍后再确认。')
+                rows.append((row, completed_at))
+            stamp = now()
+            count = 0
+            for row, completed_at in rows:
+                if row['activation_status'] in ('activated', 'verified'):
+                    continue
+                self.db.execute('''UPDATE tasks SET status='success',activation_status='activated',
+                    registration_status='confirmed',submitted_at=COALESCE(submitted_at,?),
+                    verified_by='user',followup_status=CASE WHEN followup_status='none' THEN 'todo'
+                    ELSE followup_status END,note='用户确认账号已激活。',updated_at=? WHERE email=?''',
+                    (completed_at, stamp, row['email']))
+                self.db.execute("UPDATE jobs SET state='done' WHERE email=? AND kind='activation' AND state IN ('queued','review')",
+                                (row['email'],))
+                count += 1
+            return count
+
+    def ensure_activated_status(self, email):
+        """Keep the overall task and vote state aligned with confirmed activation."""
+        with self.lock, self.db:
+            self.db.execute('''UPDATE tasks SET status='success',registration_status='confirmed',
+                followup_status=CASE WHEN followup_status='none' THEN 'todo' ELSE followup_status END,
+                updated_at=? WHERE email=? AND activation_status IN ('activated','verified')''',
+                (now(), email))
 
     def claim_submission(self, email):
         """Persist intent before the single click, even if the process then crashes."""
@@ -352,9 +426,9 @@ class Ledger:
 
     def add_operator(self, name, password):
         if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_-]{2,32}', name):
-            raise ValueError('操作员名称须为 2–32 位字母、数字、下划线或连字符。')
+            raise ValueError('成员名称须为 2–32 位字母、数字、下划线或连字符。')
         if not isinstance(password, str) or not password:
-            raise ValueError('操作员密码不能为空。')
+            raise ValueError('成员密码不能为空。')
         salt = os.urandom(16)
         digest = hashlib.pbkdf2_hmac('sha256', password.encode(), salt, 260_000)
         with self.lock, self.db:
@@ -395,6 +469,28 @@ class Ledger:
                 self.db.execute('DELETE FROM operator_sessions WHERE token_hash=?',
                                 (hashlib.sha256(token.encode()).hexdigest(),))
 
+    def operator_stats(self):
+        with self.lock, self.db:
+            self._expire_claims_locked()
+            return [dict(row) for row in self.db.execute('''SELECT o.name,
+                COUNT(DISTINCT m.email) AS completed,
+                MAX(h.email) AS active_email,MAX(t.rowid) AS active_number
+                FROM operators o
+                LEFT JOIN manual_completions m ON m.owner=o.name
+                LEFT JOIN human_claims h ON h.owner=o.name AND h.mode='manual'
+                LEFT JOIN tasks t ON t.email=h.email
+                GROUP BY o.name ORDER BY o.name''')]
+
+    def member_stats(self, name):
+        with self.lock, self.db:
+            self._expire_claims_locked()
+            completed = self.db.execute(
+                'SELECT COUNT(DISTINCT email) FROM manual_completions WHERE owner=?', (name,)).fetchone()[0]
+            pending = self.db.execute('''SELECT COUNT(*) FROM tasks t
+                JOIN credentials c ON c.email=t.email
+                WHERE t.status='human' AND t.submitted_at IS NULL''').fetchone()[0]
+            return {'completed': completed, 'pending': pending}
+
     def _expire_claims_locked(self):
         expired = [row['claim_id'] for row in self.db.execute(
             "SELECT claim_id FROM human_claims WHERE phase='verifying' AND deadline<=?", (time.time(),))]
@@ -412,7 +508,7 @@ class Ledger:
 
     def human_candidates(self):
         with self.lock:
-            return [dict(row) for row in self.db.execute('''SELECT t.email
+            return [dict(row) for row in self.db.execute('''SELECT t.rowid AS number,t.email
                 FROM tasks t JOIN credentials c ON c.email=t.email
                 WHERE t.status='human' AND t.submitted_at IS NULL
                 ORDER BY t.rowid LIMIT 200''')]
@@ -527,7 +623,7 @@ class Ledger:
                 registration_status='confirmed', activation_status='awaiting_email',
                 note=?, submitted_at=?, updated_at=?
                 WHERE email=? AND status='authenticating' AND submitted_at IS NULL''',
-                (f'操作员 {owner} 已确认在自己浏览器提交注册申请；正在检查激活邮件。',
+                (f'LKS 董事会成员 {owner} 已确认在自己浏览器提交注册申请；正在检查激活邮件。',
                  stamp, stamp, email))
             if updated.rowcount != 1:
                 raise ValueError('此账号已有提交记录，未重复注册。')
@@ -563,16 +659,57 @@ class Ledger:
             self.db.execute('UPDATE jobs SET state=?,run_after=? WHERE id=?',
                             (state, time.time()+delay, job_id))
 
+    def discard_job(self, job_id):
+        """Remove a check whose saved prerequisite state is incomplete."""
+        with self.lock, self.db:
+            self.db.execute('DELETE FROM jobs WHERE id=?', (job_id,))
+
+    def return_to_registration(self, email):
+        """Return a timed-out confirmed submission to the manual registration queue."""
+        with self.lock, self.db:
+            changed = self.db.execute('''UPDATE tasks SET status='human',
+                registration_status='form_ready', activation_status='not_started',
+                submitted_at=NULL, note='等待激活邮件超时；已返回注册队列，请先核对 TVB 页面再重新提交。',
+                updated_at=? WHERE email=? AND status='awaiting_email'
+                AND registration_status='confirmed' AND activation_status='awaiting_email'
+                AND submitted_at IS NOT NULL''', (now(), email))
+            return changed.rowcount == 1
+
     def job_counts(self):
         with self.lock:
             return {r['state']:r['count'] for r in self.db.execute(
                 'SELECT state,COUNT(*) AS count FROM jobs GROUP BY state')}
 
+    def queue_snapshot(self, limit=24):
+        """Small live queue view with stable task numbers and full counts."""
+        with self.lock, self.db:
+            self._expire_claims_locked()
+            running = [dict(row) for row in self.db.execute('''SELECT t.rowid AS number,j.email,j.kind,j.state,
+                t.activation_status,
+                NULL AS owner,'background' AS mode FROM jobs j JOIN tasks t ON t.email=j.email
+                WHERE j.state='running' ORDER BY j.id''')]
+            running += [dict(row) for row in self.db.execute('''SELECT t.rowid AS number,h.email,
+                'registration' AS kind,'running' AS state,h.owner,h.mode
+                FROM human_claims h JOIN tasks t ON t.email=h.email ORDER BY h.deadline''')]
+            waiting_count = self.db.execute("SELECT COUNT(*) FROM jobs WHERE state='queued'").fetchone()[0]
+            waiting = [dict(row) for row in self.db.execute('''SELECT t.rowid AS number,j.email,j.kind,j.state,
+                t.activation_status,
+                j.run_after,NULL AS owner,'background' AS mode FROM jobs j JOIN tasks t ON t.email=j.email
+                WHERE j.state='queued' ORDER BY j.run_after,j.id LIMIT ?''', (limit,))]
+            recent_login = [dict(row) for row in self.db.execute('''SELECT t.rowid AS number,
+                j.email,j.state,j.run_after AS finished_at,t.login_status,t.note
+                FROM jobs j JOIN tasks t ON t.email=j.email
+                WHERE j.kind='login' AND j.state IN ('done','review')
+                ORDER BY j.run_after DESC LIMIT 8''')]
+            return {'running': running, 'waiting': waiting,
+                    'running_count': len(running), 'waiting_count': waiting_count,
+                    'recent_login': recent_login}
+
     def export_csv(self):
         out = io.StringIO()
         writer = csv.writer(out)
         writer.writerow(['邮箱', '总状态', '邮箱状态', '注册状态', '激活状态', '登录状态',
-                         '后续人工任务', '后续任务备注', '说明', '提交时间', '更新时间', '验证方式'])
+                         '投票任务', '投票备注', '说明', '提交时间', '更新时间', '验证方式'])
         for r in self.rows():
             writer.writerow([csv_cell(v) for v in (
                 r['email'], LABELS[r['status']], MAIL_LABELS[r['mail_status']],

@@ -1,12 +1,8 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>人工验证区 · TVB</title><link rel="stylesheet" href="/human.css"><script src="/human.js" defer></script></head>
-<body><main class="portal"><header><h1>待人机验证</h1><p>选择一个账号进入验证页面；服务器已经填写注册资料。</p></header>
-<section id="login-panel" class="panel" hidden><h2>操作员登录</h2><form id="login-form">
-<label>用户名<input id="operator-name" autocomplete="username" required></label>
-<label>密码<input id="operator-password" type="password" autocomplete="current-password" required></label>
-<button type="submit">登录并查看列表</button></form></section>
-<section id="work-panel" class="panel" hidden><div class="topline"><span id="operator-label"></span><button id="logout" class="subtle">退出登录</button></div>
+<body><main class="portal"><header><h1>待人机验证</h1><p>选择账号后，服务器会直接打开 TVB 注册页，间隔随机 2–4 秒填写资料，再由你完成人机验证。</p></header>
+<section id="work-panel" class="panel" hidden><div class="topline"><span id="operator-label"></span><a href="/" class="subtle">返回主面板</a></div>
 <h2 id="work-title">待验证列表</h2><p id="work-message"></p>
 <div id="claim-card" hidden><strong id="claim-email"></strong><p id="deadline"></p>
 <a id="session-link" class="action" href="#">继续认证</a>

@@ -26,6 +26,12 @@ async function request(path, payload) {
 function showError(message) { $('error').textContent=message; $('error').hidden=false; }
 function clearError() { $('error').hidden=true; }
 function showNotice(message) { $('notice').textContent=message; $('notice').hidden=false; }
+async function updateStats() {
+  if (!operator) return;
+  const stats=await request('/api/human/manual/stats');
+  $('member-stats').textContent=`我已完成 ${stats.completed} 个 · 待领取 ${stats.pending} 个`;
+  $('member-stats').hidden=false;
+}
 function setClaim(value) {
   claim=value;
   if (value?.server_now) serverOffset=value.server_now-Date.now()/1000;
@@ -41,10 +47,11 @@ function render() {
   $('work-panel').hidden=!operator;
   $('operator-label').hidden=!operator;
   if (!operator) return;
-  $('operator-label').textContent=`操作员：${operator}`;
+  $('operator-label').textContent=`LKS集团成员：${operator}`;
   $('task-card').hidden=!claim;
   $('empty-card').hidden=!!claim;
   if (claim) {
+    $('task-number').textContent=`编号 #${claim.number}`;
     $('task-email').textContent=claim.email;
     $('task-password').textContent=claim.password;
     $('register-link').href=claim.register_url;
@@ -72,16 +79,13 @@ async function loadTask(autoClaim) {
   const current=(await request('/api/human/manual/current')).claim;
   setClaim(current);
   if (!current && autoClaim) setClaim((await request('/api/human/manual/claim',{})).claim);
+  await updateStats().catch(()=>{});
 }
 
 async function init() {
-  try {
-    operator=(await request('/api/human/me')).name;
-    render(); await loadTask(true);
-  } catch (error) {
-    if (error.status!==401) showError(error.message);
-    render();
-  }
+  // The shared device may still have another member's cookie. Always start at login.
+  render();
+  try { await request('/api/human/logout',{}); } catch (_) {}
   $('login-form').addEventListener('submit',async e=>{
     e.preventDefault(); clearError();
     try {
@@ -101,6 +105,7 @@ async function init() {
     try {
       const result=await request('/api/human/manual/next',{claim_id:claim.claim_id});
       setClaim(result.claim);
+      await updateStats().catch(()=>{});
       showNotice(`${completed} 已记录为完成注册申请，激活检查已排队。`);
       if (!result.claim) $('empty-message').textContent='当前没有更多待处理账号。';
     } catch (error) { showError(error.message); }
@@ -112,6 +117,7 @@ async function init() {
     try {
       await request('/api/human/manual/release',{claim_id:claim.claim_id});
       setClaim(null); $('empty-message').textContent='账号已放回队列。';
+      await updateStats().catch(()=>{});
       showNotice('账号已放回队列，没有记录注册完成。');
     } catch (error) { showError(error.message); }
     finally { button.disabled=false; }
@@ -120,6 +126,7 @@ async function init() {
     const button=$('claim-next'); button.disabled=true; clearError();
     try {
       setClaim((await request('/api/human/manual/claim',{})).claim);
+      await updateStats().catch(()=>{});
       if (!claim) $('empty-message').textContent='当前没有待处理账号。';
     } catch (error) { showError(error.message); }
     finally { button.disabled=false; }
@@ -139,5 +146,6 @@ async function init() {
       } else setClaim(current);
     } catch (_) {}
   },15000);
+  setInterval(()=>updateStats().catch(()=>{}),15000);
 }
 init();

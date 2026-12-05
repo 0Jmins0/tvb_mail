@@ -4,7 +4,7 @@ import queue
 import threading
 import time
 
-from automation import BrowserTask, Control, TaskIssue
+from automation import BrowserTask, Cancelled, Control, TaskIssue
 
 
 class HumanSession:
@@ -122,8 +122,10 @@ class HumanSession:
                 context = browser.new_context(viewport={'width':self.WIDTH,'height':self.HEIGHT},
                                               locale='zh-TW', timezone_id='Asia/Shanghai')
                 dashboard = context.new_page()
-                task = BrowserTask(context, dashboard, self.account, Control())
-                task.fill_registration(self.password)
+                control = Control()
+                control.stop = self.stop
+                task = BrowserTask(context, dashboard, self.account, control)
+                task.fill_registration(self.password, paced=True)
                 page = task.tvb
                 self._set_state('ready')
                 last_frame = 0
@@ -157,6 +159,10 @@ class HumanSession:
                 self.ledger.release_human_claim(self.claim['owner'], self.claim['claim_id'],
                                                 '本次认证已结束；账号已返回待认证队列。')
                 self._set_state('expired')
+        except Cancelled:
+            self.ledger.release_human_claim(self.claim['owner'], self.claim['claim_id'],
+                                            '本次认证已结束；账号已返回待认证队列。')
+            self._set_state('expired')
         except Exception:
             row = self.ledger.get(self.account.email)
             if row and row['submitted_at']:

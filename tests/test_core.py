@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from core import (ACT_LABELS, LOGIN_LABELS, REG_LABELS, Ledger, TZ, csv_cell,
-                  links_in, new_link, parse_accounts, valid_link, valid_password)
+                  links_in, new_link, now, parse_accounts, valid_link, valid_password)
 from link_import import delivery_page_url, fetch_delivery_text, valid_delivery_link
 
 
@@ -54,6 +54,69 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(ledger.human_claim('bob', mode='manual')['claim_id'], second['claim_id'])
             self.assertEqual(ledger.get(second['email'])['status'], 'authenticating')
             self.assertTrue(ledger.complete_manual_human('alice', first['claim_id'])['already_completed'])
+            ledger.close()
+
+    def test_manual_activation_confirmation_finishes_pending_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Ledger(Path(directory)/'tasks.db')
+            account = parse_accounts(ROW)[0][0]
+            ledger.import_accounts([account])
+            ledger.set(account.email, 'human')
+            claim = ledger.claim_next_human('alice', mode='manual')
+            ledger.complete_manual_human('alice', claim['claim_id'])
+            self.assertEqual(ledger.confirm_manual_activation([account.email]), 1)
+            row = ledger.get(account.email)
+            self.assertEqual((row['status'], row['activation_status'], row['verified_by'],
+                              row['followup_status']), ('success', 'activated', 'user', 'todo'))
+            self.assertEqual(ledger.job_counts().get('queued', 0), 0)
+            self.assertEqual(ledger.confirm_manual_activation([account.email]), 0)
+            ledger.close()
+
+    def test_manual_activation_recovers_registration_after_mail_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Ledger(Path(directory)/'tasks.db')
+            account = parse_accounts(ROW)[0][0]
+            ledger.import_accounts([account])
+            ledger.set(account.email, 'human')
+            claim = ledger.claim_next_human('alice', mode='manual')
+            ledger.complete_manual_human('alice', claim['claim_id'])
+            original = ledger.get(account.email)['submitted_at']
+            self.assertTrue(ledger.return_to_registration(account.email))
+            self.assertIsNone(ledger.get(account.email)['submitted_at'])
+            self.assertEqual(ledger.confirm_manual_activation([account.email]), 1)
+            row = ledger.get(account.email)
+            self.assertEqual((row['status'], row['registration_status'], row['activation_status'],
+                              row['submitted_at']), ('success', 'confirmed', 'activated', original))
+            ledger.close()
+
+    def test_manual_activation_accepts_opened_link_and_syncs_all_statuses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Ledger(Path(directory)/'tasks.db')
+            account = parse_accounts(ROW)[0][0]
+            ledger.import_accounts([account])
+            ledger.set(account.email, 'review', submitted_at=now())
+            ledger.progress(account.email, mail='usable', registration='existing',
+                            activation='link_opened', login='review')
+            ledger.enqueue_job(account.email, 'activation')
+            self.assertEqual(ledger.confirm_manual_activation([account.email]), 1)
+            row = ledger.get(account.email)
+            self.assertEqual((row['status'], row['registration_status'], row['activation_status'],
+                              row['followup_status'], row['login_status'], row['verified_by']),
+                             ('success', 'confirmed', 'activated', 'todo', 'review', 'user'))
+            self.assertEqual(ledger.job_counts().get('queued', 0), 0)
+            ledger.close()
+
+    def test_confirmed_activation_repairs_overall_status_without_changing_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Ledger(Path(directory)/'tasks.db')
+            account = parse_accounts(ROW)[0][0]
+            ledger.import_accounts([account])
+            ledger.set(account.email, 'review', verified_by='browser')
+            ledger.progress(account.email, activation='activated')
+            ledger.ensure_activated_status(account.email)
+            row = ledger.get(account.email)
+            self.assertEqual((row['status'], row['registration_status'], row['followup_status'],
+                              row['verified_by']), ('success', 'confirmed', 'todo', 'browser'))
             ledger.close()
 
     def test_operator_claims_are_unique_expire_and_submit_once(self):
@@ -108,9 +171,22 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(ledger.job_counts().get('review'),1)
             ledger.close()
 
+    def test_restart_clears_interrupted_login_checking_label(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'tasks.db'
+            ledger = Ledger(path)
+            account = parse_accounts(ROW)[0][0]
+            ledger.add([account])
+            ledger.progress(account.email, login='checking')
+            ledger.close()
+            ledger = Ledger(path)
+            self.assertEqual(ledger.get(account.email)['login_status'], 'review')
+            self.assertIn('登录检查中断', ledger.get(account.email)['note'])
+            ledger.close()
+
     def test_displayed_stage_labels_are_three_clear_states(self):
         self.assertEqual(set(REG_LABELS.values()), {'未检查', '未注册', '已注册'})
-        self.assertEqual(set(ACT_LABELS.values()), {'未检查', '未激活', '已激活'})
+        self.assertEqual(set(ACT_LABELS.values()), {'无邮件', '待点击', '已激活'})
         self.assertEqual(set(LOGIN_LABELS.values()), {'未检查', '待检查', '登录正常'})
         self.assertEqual(REG_LABELS['submitted'], '未检查')
 
@@ -277,18 +353,92 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(csv_cell('+person@example.com'), "'+person@example.com")
         self.assertEqual(csv_cell('person@example.com'), 'person@example.com')
 
-    def test_bulk_5000_import_and_limit(self):
-        rows = '\n'.join(ROW.replace('person@', f'person{i}@') for i in range(5000))
+    def test_bulk_10000_import_and_limit(self):
+        rows = '\n'.join(ROW.replace('person@', f'person{i}@') for i in range(10000))
         accounts, duplicates = parse_accounts(rows)
-        self.assertEqual((len(accounts), duplicates), (5000, 0))
+        self.assertEqual((len(accounts), duplicates), (10000, 0))
         with tempfile.TemporaryDirectory() as directory:
             ledger = Ledger(Path(directory)/'tasks.db')
-            self.assertEqual(ledger.add(accounts), 5000)
+            self.assertEqual(ledger.add(accounts), 10000)
             self.assertEqual(ledger.add(accounts), 0)
-            self.assertEqual(len(ledger.rows()), 5000)
+            self.assertEqual(len(ledger.rows()), 10000)
+            self.assertEqual((ledger.rows()[0]['number'], ledger.rows()[-1]['number']), (1, 10000))
             ledger.close()
         with self.assertRaises(ValueError):
             parse_accounts(rows+'\n'+ROW)
+
+    def test_live_queue_numbers_claims_and_counts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Ledger(Path(directory)/'tasks.db')
+            accounts, _ = parse_accounts('\n'.join(
+                ROW.replace('person@', f'person{i}@') for i in range(3)))
+            ledger.import_accounts(accounts)
+            ledger.set(accounts[0].email, 'human')
+            ledger.set(accounts[1].email, 'human')
+            claim = ledger.claim_next_human('alice', accounts[1].email, mode='manual')
+            ledger.enqueue_job(accounts[2].email, 'mail')
+            queue = ledger.queue_snapshot()
+            self.assertEqual(queue['running_count'], 1)
+            self.assertEqual(queue['running'][0]['number'], 2)
+            self.assertEqual(queue['waiting_count'], 1)
+            self.assertEqual({item['number'] for item in queue['waiting']}, {3})
+            self.assertIsInstance(queue['waiting'][0]['run_after'], float)
+            self.assertEqual(ledger.get(claim['email'])['number'], 2)
+            ledger.close()
+
+    def test_finished_login_check_remains_visible_in_queue_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Ledger(Path(directory)/'tasks.db')
+            account = parse_accounts(ROW)[0][0]
+            ledger.import_accounts([account])
+            ledger.enqueue_job(account.email, 'login')
+            job = ledger.pop_job()
+            ledger.progress(account.email, login='review')
+            ledger.note(account.email, '登录页面未能明确确认结果，请人工核对。')
+            ledger.finish_job(job['id'], 'done')
+            queue = ledger.queue_snapshot()
+            self.assertEqual(queue['waiting_count'], 0)
+            self.assertEqual(queue['recent_login'][0]['number'], 1)
+            self.assertEqual(queue['recent_login'][0]['login_status'], 'review')
+            self.assertIn('人工核对', queue['recent_login'][0]['note'])
+            ledger.close()
+
+    def test_restart_recovers_unconfirmed_opened_activation_link(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'tasks.db'
+            ledger = Ledger(path)
+            account = parse_accounts(ROW)[0][0]
+            ledger.import_accounts([account])
+            ledger.set(account.email, 'human')
+            claim = ledger.claim_next_human('alice', mode='manual')
+            ledger.complete_manual_human('alice', claim['claim_id'])
+            ledger.progress(account.email, activation='link_opened')
+            job_id = ledger.db.execute("SELECT id FROM jobs WHERE kind='activation'").fetchone()[0]
+            ledger.finish_job(job_id, 'review')
+            ledger.close()
+            ledger = Ledger(path)
+            queue = ledger.queue_snapshot()
+            self.assertEqual(queue['waiting_count'], 1)
+            self.assertEqual(queue['waiting'][0]['number'], 1)
+            self.assertEqual(queue['waiting'][0]['kind'], 'activation')
+            ledger.close()
+
+    def test_restart_keeps_activation_retry_schedule(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'tasks.db'
+            ledger = Ledger(path)
+            account = parse_accounts(ROW)[0][0]
+            ledger.import_accounts([account])
+            ledger.set(account.email, 'human')
+            claim = ledger.claim_next_human('alice', mode='manual')
+            ledger.complete_manual_human('alice', claim['claim_id'])
+            job_id = ledger.db.execute("SELECT id FROM jobs WHERE kind='activation'").fetchone()[0]
+            ledger.finish_job(job_id, 'queued', delay=300)
+            original = ledger.queue_snapshot()['waiting'][0]['run_after']
+            ledger.close()
+            ledger = Ledger(path)
+            self.assertEqual(ledger.queue_snapshot()['waiting'][0]['run_after'], original)
+            ledger.close()
 
     def test_interrupted_activation_check_remains_resumable(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -320,7 +470,7 @@ class CoreTests(unittest.TestCase):
                              ('usable', 'submitted', 'activated', 'todo', '人工后续任务'))
             exported = ledger.export_csv()
             self.assertIn('邮箱状态', exported)
-            self.assertIn('后续人工任务', exported)
+            self.assertIn('投票任务', exported)
             ledger.progress(accounts[0].email, activation='review')
             with self.assertRaises(ValueError):
                 ledger.set_followup([accounts[0].email], 'done')

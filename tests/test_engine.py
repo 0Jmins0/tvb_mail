@@ -3,9 +3,11 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-from automation import Engine, TaskIssue
-from core import Ledger, parse_accounts
+from automation import BrowserTask, Engine, LOGIN_URL, TaskIssue
+from core import Ledger, now, parse_accounts
 
 
 class FakeTask:
@@ -20,7 +22,7 @@ class FakeTask:
             raise self.runtime.issue
         return {'https://id.tvb.com/tc/email/verify/old'}, self.runtime.history
 
-    def fill_registration(self, password):
+    def fill_registration(self, password, paced=False):
         pass
 
     def captcha_ready(self):
@@ -38,8 +40,10 @@ class FakeTask:
             raise TaskIssue('邮件等待超时。')
         return 'https://id.tvb.com/tc/email/verify/new'
 
-    def activate(self, link):
+    def activate(self, link, on_open=None):
         self.runtime.activations += 1
+        if on_open:
+            on_open()
         return self.runtime.activation_confirmed
 
 
@@ -61,6 +65,57 @@ class FakeRuntime:
 
     def task(self, account, control):
         return FakeTask(self, account, control)
+
+
+class LoginRedirectTests(unittest.TestCase):
+    def test_tvb_login_success_path_confirms_login(self):
+        task = BrowserTask.__new__(BrowserTask)
+        task.account = SimpleNamespace(email='person@example.com')
+        task.control = Mock()
+        task.tvb = Mock(url=LOGIN_URL)
+        task.tvb.locator.return_value.count.return_value = 0
+        task.tvb.locator.return_value.click.side_effect = lambda: setattr(
+            task.tvb, 'url', 'https://id.tvb.com/tc/loginSuccess')
+        steps = []
+        with patch('automation.guard', return_value=''):
+            self.assertTrue(task.check_login('password', on_step=steps.append))
+        self.assertIn('已跳转到 TVB 登录成功页，确认登录成功。', steps)
+
+    def test_tvb_main_site_redirect_confirms_login_without_logout_button(self):
+        task = BrowserTask.__new__(BrowserTask)
+        task.account = SimpleNamespace(email='person@example.com')
+        task.control = Mock()
+        task.tvb = Mock(url=LOGIN_URL)
+        task.tvb.locator.return_value.count.return_value = 0
+        task.tvb.locator.return_value.click.side_effect = lambda: setattr(
+            task.tvb, 'url', 'https://www.tvb.com/')
+        steps = []
+        with patch('automation.guard', return_value='TVB 首頁'):
+            self.assertTrue(task.check_login('password', on_step=steps.append))
+        self.assertIn('已跳转到 TVB 页面，确认登录成功。', steps)
+
+    def test_unrelated_redirect_does_not_confirm_login(self):
+        task = BrowserTask.__new__(BrowserTask)
+        task.account = SimpleNamespace(email='person@example.com')
+        task.control = Mock()
+        task.tvb = Mock(url=LOGIN_URL)
+        task.tvb.locator.return_value.count.return_value = 0
+        task.tvb.locator.return_value.click.side_effect = lambda: setattr(
+            task.tvb, 'url', 'https://www.tvb.com.example.org/')
+        with patch('automation.guard', return_value='其他页面'):
+            self.assertFalse(task.check_login('password'))
+
+    def test_similar_identity_path_does_not_confirm_login(self):
+        task = BrowserTask.__new__(BrowserTask)
+        task.account = SimpleNamespace(email='person@example.com')
+        task.control = Mock()
+        task.tvb = Mock(url=LOGIN_URL)
+        task.tvb.locator.return_value.count.return_value = 0
+        task.tvb.locator.return_value.click.side_effect = lambda: setattr(
+            task.tvb, 'url', 'https://id.tvb.com/tc/loginSuccessFake')
+        task.tvb.get_by_role.return_value.all.return_value = []
+        with patch('automation.guard', return_value='其他页面'):
+            self.assertFalse(task.check_login('password'))
 
 
 class EngineTests(unittest.TestCase):
@@ -104,6 +159,16 @@ class EngineTests(unittest.TestCase):
         self.run_sync()
         self.assertEqual(self.runtime.submissions, 2)
 
+    def test_activation_check_syncs_previously_confirmed_status(self):
+        account = self.accounts[0]
+        self.ledger.set(account.email, 'review', submitted_at=now(), verified_by='user')
+        self.ledger.progress(account.email, mail='usable', registration='confirmed',
+                             activation='activated')
+        self.engine.check([account], 'activation', 'Example123', interval=0)
+        row = self.ledger.get(account.email)
+        self.assertEqual((row['status'], row['activation_status'], row['followup_status'],
+                          row['verified_by']), ('success', 'activated', 'todo', 'user'))
+
     def test_mail_precheck_failure_never_submits(self):
         self.runtime.issue = TaskIssue('邮箱封禁。')
         self.run_sync()
@@ -138,6 +203,20 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(any('注册检查完成' in message for message in messages))
         self.assertEqual(self.ledger.get(self.accounts[0].email)['registration_status'], 'review')
         self.assertEqual(self.engine.activity, '')
+
+    def test_activation_check_clicks_and_verifies_after_finding_mail(self):
+        email = self.accounts[0].email
+        with self.ledger.lock, self.ledger.db:
+            self.ledger.db.execute('''UPDATE tasks SET status='awaiting_email',mail_status='usable',
+                registration_status='confirmed',activation_status='awaiting_email',submitted_at=?
+                WHERE email=?''', (now(), email))
+        self.engine.check([self.accounts[0]], 'activation', 'Example123', interval=0)
+        row = self.ledger.get(email)
+        self.assertEqual(row['activation_status'], 'activated')
+        self.assertEqual(self.runtime.activations, 1)
+        self.assertEqual(row['followup_status'], 'todo')
+        self.assertTrue(any(event[1] == 'activation_link_found' for event in self.events))
+        self.assertTrue(any(event[1] == 'activation_verifying' for event in self.events))
 
     def test_resume_activation_without_registration(self):
         self.runtime.mail_error = True

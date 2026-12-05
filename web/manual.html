@@ -1,14 +1,14 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>手动注册工作台 · TVB</title><link rel="stylesheet" href="/human.css"><link rel="stylesheet" href="/manual.css"><script src="/manual.js" defer></script></head>
-<body><main class="manual-portal"><header class="manual-header"><div><h1>手动注册工作台</h1><p>一次领取一个账号，在自己的浏览器完成注册。</p></div><span id="operator-label" hidden></span></header>
-<section id="login-panel" class="panel" hidden><h2>操作员登录</h2><form id="login-form">
+<title>LKS集团</title><link rel="stylesheet" href="/human.css"><link rel="stylesheet" href="/manual.css"><script src="/manual.js" defer></script></head>
+<body><main class="manual-portal"><header class="manual-header"><div><h1>LKS集团</h1><p>一次领取一个账号，在自己的浏览器完成注册。</p><p id="member-stats" hidden></p></div><span id="operator-label" hidden></span></header>
+<section id="login-panel" class="panel" hidden><h2>LKS集团成员登录</h2><form id="login-form">
 <label>用户名<input id="operator-name" autocomplete="username" required></label>
 <label>密码<input id="operator-password" type="password" autocomplete="current-password" required></label>
 <button type="submit">登录并领取账号</button></form></section>
 <section id="work-panel" class="panel" hidden>
 <div class="manual-topline"><h2>当前账号</h2><button id="logout" class="subtle" type="button">退出登录</button></div>
-<div id="task-card" hidden><p class="lease" id="deadline"></p>
+<div id="task-card" hidden><p class="lease"><span id="task-number"></span> · <span id="deadline"></span></p>
 <div class="copy-field"><div><span>注册邮箱</span><strong id="task-email"></strong></div><button id="copy-email" type="button">复制邮箱</button></div>
 <div class="copy-field"><div><span>TVB 注册密码（填写两次）</span><strong id="task-password"></strong></div><button id="copy-password" type="button">复制密码</button></div>
 <a id="register-link" class="action register-link" href="#" target="_blank" rel="noopener noreferrer">打开 TVB 注册页 ↗</a>
