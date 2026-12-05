@@ -118,25 +118,25 @@ def links_in(text):
     return {v for v in re.findall(r'https://[^\s<>"\']+', text) if valid_link(v)}
 
 
-def new_link(messages, old_links, submitted_at, clock=None):
-    """Require the right subject, a submission-relative date and an exact allowed URL."""
-    clock = clock or datetime.now(TZ)
-    start = datetime.fromisoformat(submitted_at)
-    if start.tzinfo is None:
-        raise ValueError('提交时间缺少时区，需要人工核对。')
-    candidates = set()
-    for msg in messages:
+def new_link(messages, old_links):
+    """Return the newest unused TVB verification link in the mailbox."""
+    candidates = []
+    for index, msg in enumerate(messages):
         if msg.get('subject', '').strip() != 'TVB 會員賬戶確認電郵':
             continue
         try:
             date = datetime.strptime(msg['date'].strip(), '%Y/%m/%d %H:%M').replace(tzinfo=TZ)
-        except (KeyError, ValueError):
-            continue
-        if start - timedelta(minutes=2) <= date <= clock + timedelta(minutes=2):
-            candidates |= links_in(msg.get('preview', '')) - old_links
-    if len(candidates) > 1:
-        raise ValueError('找到多个新激活链接，需要人工核对。')
-    return next(iter(candidates), None)
+        except (KeyError, ValueError, AttributeError):
+            date = datetime.min.replace(tzinfo=TZ)
+        for link in links_in(msg.get('preview', '')) - old_links:
+            candidates.append((date, -index, link))
+    if not candidates:
+        return None
+    newest = max((date, order) for date, order, _ in candidates)
+    newest_links = {link for date, order, link in candidates if (date, order) == newest}
+    if len(newest_links) > 1:
+        raise ValueError('最新邮件中有多个激活链接，需要人工核对。')
+    return newest_links.pop()
 
 
 def csv_cell(value):
@@ -185,9 +185,19 @@ class Ledger:
             id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL COLLATE NOCASE,
             kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued',
             run_after REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+            priority INTEGER NOT NULL DEFAULT 2,
             UNIQUE(email,kind))''')
         self.db.execute('CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)')
         self.db.execute('CREATE INDEX IF NOT EXISTS idx_jobs_state_run ON jobs(state,run_after)')
+        job_columns = {row['name'] for row in self.db.execute('PRAGMA table_info(jobs)')}
+        if 'priority' not in job_columns:
+            self.db.execute('ALTER TABLE jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 2')
+        self.db.execute("""UPDATE jobs SET priority=CASE kind
+            WHEN 'intake' THEN 0 WHEN 'mail' THEN 1 WHEN 'registration' THEN 2
+            WHEN 'activation' THEN 3 ELSE 4 END
+            WHERE priority!=CASE kind WHEN 'intake' THEN 0 WHEN 'mail' THEN 1
+                WHEN 'registration' THEN 2 WHEN 'activation' THEN 3 ELSE 4 END""")
+        self.db.execute('CREATE INDEX IF NOT EXISTS idx_jobs_dispatch ON jobs(state,priority,run_after,id)')
         columns = {row['name'] for row in self.db.execute('PRAGMA table_info(tasks)')}
         migrations = {
             'mail_status': "TEXT NOT NULL DEFAULT 'unknown'",
@@ -211,7 +221,8 @@ class Ledger:
                 WHERE status='authenticating' AND submitted_at IS NULL AND
                 email NOT IN (SELECT email FROM human_claims WHERE mode='manual')""")
             self.db.execute("DELETE FROM human_claims WHERE mode='browser'")
-            self.db.execute("UPDATE jobs SET state='review' WHERE state='running'")
+            self.db.execute("UPDATE jobs SET state='queued' WHERE state='running' AND kind='intake'")
+            self.db.execute("UPDATE jobs SET state='review' WHERE state='running' AND kind!='intake'")
             self.db.execute("""UPDATE tasks SET login_status='review',
                 note='上次登录检查中断；可重新提交检查。',updated_at=?
                 WHERE login_status='checking'""", (now(),))
@@ -648,16 +659,38 @@ class Ledger:
         if kind not in ('activation', 'mail', 'registration', 'login'):
             raise ValueError('未知后台任务。')
         with self.lock, self.db:
-            self.db.execute('''INSERT INTO jobs(email,kind,state,run_after) VALUES(?,?,'queued',?)
-                ON CONFLICT(email,kind) DO UPDATE SET state='queued',run_after=excluded.run_after,attempts=0
-                WHERE jobs.state IN ('done','review','queued')''', (email, kind, time.time()+delay))
+            priority = {'mail':1, 'registration':2, 'activation':3, 'login':4}[kind]
+            self.db.execute('''INSERT INTO jobs(email,kind,state,run_after,priority) VALUES(?,?,'queued',?,?)
+                ON CONFLICT(email,kind) DO UPDATE SET state='queued',run_after=excluded.run_after,
+                    priority=excluded.priority,attempts=0
+                WHERE jobs.state IN ('done','review','queued')''',
+                (email, kind, time.time()+delay, priority))
 
-    def pop_job(self):
+    def enqueue_intake_batch(self, emails):
+        stamp = time.time()
         with self.lock, self.db:
-            row = self.db.execute("""SELECT * FROM jobs WHERE state='queued' AND run_after<=?
-                ORDER BY CASE kind WHEN 'mail' THEN 0 WHEN 'registration' THEN 1
-                    WHEN 'activation' THEN 2 ELSE 3 END,run_after,id LIMIT 1""",
-                                  (time.time(),)).fetchone()
+            self.db.executemany('''INSERT INTO jobs(email,kind,state,run_after,priority)
+                VALUES(?,'intake','queued',?,0)
+                ON CONFLICT(email,kind) DO UPDATE SET state='queued',run_after=excluded.run_after,
+                    priority=0,attempts=0 WHERE jobs.state IN ('done','review','queued')''',
+                ((email, stamp) for email in emails))
+
+    def cancel_queued_intake(self):
+        with self.lock, self.db:
+            return self.db.execute("DELETE FROM jobs WHERE kind='intake' AND state='queued'").rowcount
+
+    def has_active_intake(self):
+        with self.lock:
+            return bool(self.db.execute("SELECT 1 FROM jobs WHERE kind='intake' AND state IN ('queued','running') LIMIT 1").fetchone())
+
+    def pop_job(self, intake_only=False):
+        with self.lock, self.db:
+            row = self.db.execute("""SELECT j.* FROM jobs j
+                WHERE j.state='queued' AND j.run_after<=? AND (?=0 OR j.kind='intake')
+                  AND NOT EXISTS (SELECT 1 FROM jobs active
+                      WHERE active.email=j.email AND active.state='running')
+                ORDER BY j.priority,j.run_after,j.id LIMIT 1""",
+                                  (time.time(), int(intake_only))).fetchone()
             if not row:
                 return None
             self.db.execute("UPDATE jobs SET state='running',attempts=attempts+1 WHERE id=?", (row['id'],))
@@ -696,9 +729,7 @@ class Ledger:
                 t.activation_status,
                 j.run_after,NULL AS owner,'background' AS mode FROM jobs j JOIN tasks t ON t.email=j.email
                 WHERE j.state='queued' ORDER BY CASE WHEN j.run_after<=? THEN 0 ELSE 1 END,
-                    CASE j.kind WHEN 'mail' THEN 0
-                    WHEN 'registration' THEN 1 WHEN 'activation' THEN 2 ELSE 3 END,
-                    j.run_after,j.id LIMIT ?''', (time.time(), limit))]
+                    j.priority,j.run_after,j.id LIMIT ?''', (time.time(), limit))]
             recent_login = [dict(row) for row in self.db.execute('''SELECT t.rowid AS number,
                 j.email,j.state,j.run_after AS finished_at,t.login_status,t.note
                 FROM jobs j JOIN tasks t ON t.email=j.email

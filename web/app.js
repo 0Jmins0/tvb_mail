@@ -211,7 +211,7 @@ async function poll() {
 
 function renderLiveQueue() {
   const queue = state.queue || {running:[], waiting:[], running_count:0, waiting_count:0, recent_login:[]};
-  const labels = {mail:'检查邮箱', registration:'检查注册', activation:'检查激活',
+  const labels = {intake:'检查邮箱并入池', mail:'检查邮箱', registration:'检查注册', activation:'检查激活',
     login:'检查登录', register:'检查邮箱并入池', new:'注册', check:'检查', human:'人机验证'};
   for (const [status, target] of [['running','queue-running'], ['waiting','queue-waiting']]) {
     const items = queue[status] || [], count = queue[status+'_count'] || 0;

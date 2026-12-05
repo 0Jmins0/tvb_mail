@@ -297,7 +297,7 @@ class BrowserTask:
             for folder in ('收件箱', '垃圾箱'):
                 messages += self.refresh_folder(folder)
             try:
-                link = new_link(messages, old, submitted_at)
+                link = new_link(messages, old)
             except ValueError as exc:
                 raise TaskIssue(str(exc)) from None
             if link:
@@ -383,7 +383,8 @@ class Engine:
         self.ledger.set(email, status, note, verified_by=verified_by)
         self.announce(email, status, note)
 
-    def check(self, accounts, stage, password, interval=1, between_accounts=None):
+    def check(self, accounts, stage, password, interval=1, between_accounts=None,
+              activation_timeout=30):
         stage_name = {'mail': '邮箱状态', 'registration': '注册',
                       'activation': '激活', 'login': '登录'}
         self.runtime_error = False
@@ -434,7 +435,7 @@ class Engine:
                                     self.ledger.progress(account.email, activation='review')
                                     note = '缺少精确提交时间，无法安全匹配激活邮件。'
                                 else:
-                                    link = task.wait_link(set(), row['submitted_at'], 30)
+                                    link = task.wait_link(set(), row['submitted_at'], activation_timeout)
                                     self.ledger.progress(account.email, activation='link_found')
                                     self.announce(account.email, 'activation_link_found',
                                                   '已收到激活邮件，正在点击激活链接。')
@@ -556,6 +557,7 @@ class Engine:
     def queue_usable_mailboxes(self, accounts, between_accounts=None):
         """Check mailbox access and put usable, unsubmitted accounts in the human pool."""
         self.runtime_error = False
+        self.batch_halted = False
         try:
             with ExitStack() as stack:
                 runtime = None
@@ -587,8 +589,11 @@ class Engine:
                         self.ledger.progress(account.email, mail=value)
                         self.update(account.email, 'failed', str(exc))
                         if exc.halt_batch:
+                            self.batch_halted = True
                             break
                     except Exception:
+                        self.batch_halted = True
+                        self.runtime_error = True
                         self.ledger.progress(account.email, mail='error')
                         self.update(account.email, 'failed', '邮箱页面或连接异常；整批已停止。')
                         self.notify('', 'error', '邮箱检查中断；详细异常已隐藏。')
@@ -602,6 +607,7 @@ class Engine:
         except Cancelled:
             pass
         except Exception:
+            self.batch_halted = True
             self.runtime_error = True
             self.notify('', 'error', '邮箱检查无法启动；未继续处理整批。')
         finally:

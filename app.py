@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import webbrowser
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
 from pathlib import Path
@@ -67,12 +68,18 @@ class Service:
         self.mail_opening = False
         self.human_sessions = HumanSessionManager()
         self.max_human_sessions = max(1, min(20, int(os.environ.get('TVB_MAX_HUMAN_SESSIONS', '4'))))
-        self.browser_lock = threading.Lock()
+        self.browser_slots = threading.BoundedSemaphore(2)
+        self.intake_control = Control()
+        self.intake_active = ledger.has_active_intake()
+        self.activation_timeout = 30
+        self.background_engines = {}
         self.background_engine = None
         self.jobs_stop = threading.Event()
         self.jobs_wake = threading.Event()
-        self.jobs_worker = threading.Thread(target=self.job_loop, daemon=True)
-        self.jobs_worker.start()
+        self.jobs_workers = [threading.Thread(target=self.job_loop, daemon=True, name=f'tvb-job-{i+1}')
+                             for i in range(2)]
+        for worker in self.jobs_workers:
+            worker.start()
         self.login_failures = {}
 
     def close(self):
@@ -80,12 +87,14 @@ class Service:
         self.jobs_wake.set()
         with self.lock:
             self.link_sessions.clear()
-        if self.background_engine:
-            self.background_engine.control.stop.set()
-        self.jobs_worker.join(timeout=10)
+        with self.lock:
+            for engine, _kind in self.background_engines.values():
+                engine.control.stop.set()
+        for worker in self.jobs_workers:
+            worker.join(timeout=10)
         human_stopped = self.human_sessions.close()
         self.close_mail_browser()
-        return not self.jobs_worker.is_alive() and human_stopped
+        return not any(worker.is_alive() for worker in self.jobs_workers) and human_stopped
 
     def close_mail_browser(self):
         if self.mail_browser_process is not None:
@@ -101,70 +110,130 @@ class Service:
         self.cdp_endpoint = None
 
     def job_loop(self):
+        runtime = None
         while not self.jobs_stop.is_set():
             job = None
             try:
                 with self.lock:
-                    registration_busy = self.running() and self.operation in ('register', 'human')
-                if registration_busy:
+                    intake_paused = self.intake_active and self.intake_control.pause.is_set()
+                if intake_paused:
                     self.jobs_wake.wait(.5)
                     self.jobs_wake.clear()
                     continue
-                job = self.ledger.pop_job()
+                with self.browser_slots:
+                    if self.jobs_stop.is_set():
+                        break
+                    with self.lock:
+                        intake_only = self.intake_active
+                    job = self.ledger.pop_job(intake_only=intake_only)
+                    if job:
+                        if job['kind'] == 'login' and runtime is not None:
+                            runtime.__exit__(None, None, None)
+                            runtime = None
+                        if job['kind'] == 'login':
+                            factory = DemoRuntime if self.demo else lambda: BrowserRuntime(headless=False)
+                        else:
+                            if runtime is None:
+                                runtime = (DemoRuntime() if self.demo else BrowserRuntime(headless=True))
+                                runtime.__enter__()
+                            factory = lambda current=runtime: nullcontext(current)
+                        if self.run_job(job, factory) and runtime is not None:
+                            runtime.__exit__(None, None, None)
+                            runtime = None
                 if not job:
                     self.jobs_wake.wait(1)
                     self.jobs_wake.clear()
-                    continue
-                account = self.credentials.get(job['email'].lower())
-                if not account:
-                    self.ledger.finish_job(job['id'], 'review')
-                    continue
-                row = self.ledger.get(account.email)
-                if (self.engine and self.engine.current == account.email) or row['status'] == 'authenticating':
-                    self.ledger.finish_job(job['id'], 'queued', delay=5)
-                    continue
-                unmet = prerequisite_error(row, job['kind'])
-                if unmet:
-                    self.ledger.discard_job(job['id'])
-                    self.event(account.email, 'background_skipped', f'{job["kind"]}检查未启动：{unmet}')
-                    continue
-                factory = DemoRuntime if self.demo else lambda: BrowserRuntime(
-                    headless=job['kind'] != 'login')
-                engine = Engine(self.ledger, self.event, factory)
-                self.background_engine = engine
-                stage_label = {'mail':'邮箱状态','registration':'注册','activation':'激活','login':'登录'}[job['kind']]
-                self.event(account.email, 'background', f'后台开始检查{stage_label}。')
-                with self.browser_lock:
-                    if self.jobs_stop.is_set():
-                        self.ledger.finish_job(job['id'], 'review')
-                        break
-                    engine.check([account], job['kind'], TVB_PASSWORD, interval=0)
-                self.background_engine = None
-                row = self.ledger.get(account.email)
-                if self.jobs_stop.is_set():
-                    self.ledger.finish_job(job['id'], 'review')
-                elif (job['kind'] == 'activation' and row['status'] == 'awaiting_email'
-                      and row['activation_status'] in ('awaiting_email', 'link_found', 'link_opened')):
-                    self.ledger.finish_job(job['id'], 'queued', delay=ACTIVATION_RETRY_SECONDS)
-                    if row['activation_status'] in ('link_found', 'link_opened'):
-                        self.ledger.note(account.email, '已发现激活邮件，尚未确认成功；后台已安排复查。')
-                        self.event(account.email, 'activation_retry', '激活结果未确认，已安排下一次检查。')
-                elif engine.runtime_error:
-                    if job['kind'] == 'login':
-                        self.ledger.progress(account.email, login='review')
-                        self.ledger.note(account.email, '登录检查中断，未确认结果；可再次提交检查。')
-                        self.event(account.email, 'login_review', '登录检查中断，等待重新检查。')
-                    self.ledger.finish_job(job['id'], 'review')
-                elif job['kind'] == 'activation' and row['activation_status'] == 'review':
-                    self.ledger.finish_job(job['id'], 'review')
-                else:
-                    self.ledger.finish_job(job['id'], 'done')
             except Exception:
-                self.background_engine = None
+                if runtime is not None:
+                    try:
+                        runtime.__exit__(None, None, None)
+                    except Exception:
+                        pass
+                    runtime = None
                 if job:
                     self.ledger.finish_job(job['id'], 'review')
+                    if job['kind'] == 'intake':
+                        self.intake_control.stop.set()
+                        self.ledger.cancel_queued_intake()
                 self.event('', 'error', '后台检查中断；详细异常已隐藏。')
                 self.jobs_stop.wait(1)
+            finally:
+                if job and job['kind'] == 'intake':
+                    with self.lock:
+                        if self.intake_active and not self.ledger.has_active_intake():
+                            self.intake_active = False
+                            self.event('', 'finished', '本轮邮箱检查与入池已结束。')
+        if runtime is not None:
+            runtime.__exit__(None, None, None)
+
+    def run_job(self, job, factory):
+        account = self.credentials.get(job['email'].lower())
+        if not account:
+            self.ledger.finish_job(job['id'], 'review')
+            return False
+        row = self.ledger.get(account.email)
+        if row['status'] == 'authenticating':
+            self.ledger.finish_job(job['id'], 'queued', delay=5)
+            return False
+        if job['kind'] == 'intake':
+            if row['submitted_at'] or row['status'] not in ('queued', 'failed', 'stopped'):
+                self.ledger.discard_job(job['id'])
+                return False
+        else:
+            unmet = prerequisite_error(row, job['kind'])
+            if unmet:
+                self.ledger.discard_job(job['id'])
+                self.event(account.email, 'background_skipped', f'{job["kind"]}检查未启动：{unmet}')
+                return False
+        engine = Engine(self.ledger, self.event, factory)
+        if job['kind'] == 'intake':
+            engine.control.stop = self.intake_control.stop
+            engine.control.pause = self.intake_control.pause
+        with self.lock:
+            self.background_engines[job['id']] = (engine, job['kind'])
+            self.background_engine = engine
+        stage_label = {'intake':'邮箱可用性与入池', 'mail':'邮箱状态','registration':'注册',
+                       'activation':'激活','login':'登录'}[job['kind']]
+        self.event(account.email, 'background', f'后台开始检查{stage_label}。')
+        try:
+            if job['kind'] == 'intake':
+                engine.queue_usable_mailboxes([account])
+                if engine.batch_halted and not self.intake_control.stop.is_set():
+                    self.intake_control.stop.set()
+                    cancelled = self.ledger.cancel_queued_intake()
+                    self.event('', 'error', f'邮箱检查遇到全批次错误，已停止剩余 {cancelled} 个任务。')
+            else:
+                engine.check([account], job['kind'], TVB_PASSWORD, interval=0,
+                             activation_timeout=self.activation_timeout)
+            row = self.ledger.get(account.email)
+            if self.jobs_stop.is_set():
+                self.ledger.finish_job(job['id'], 'queued' if job['kind'] == 'intake' else 'review')
+            elif job['kind'] == 'intake':
+                self.ledger.finish_job(job['id'], 'review' if engine.runtime_error else 'done')
+            elif (job['kind'] == 'activation' and row['status'] == 'awaiting_email'
+                  and row['activation_status'] in ('awaiting_email', 'link_found', 'link_opened')):
+                self.ledger.finish_job(job['id'], 'queued', delay=ACTIVATION_RETRY_SECONDS)
+                if row['activation_status'] in ('link_found', 'link_opened'):
+                    self.ledger.note(account.email, '已发现激活邮件，尚未确认成功；后台已安排复查。')
+                    self.event(account.email, 'activation_retry', '激活结果未确认，已安排下一次检查。')
+            elif engine.runtime_error:
+                if job['kind'] == 'login':
+                    self.ledger.progress(account.email, login='review')
+                    self.ledger.note(account.email, '登录检查中断，未确认结果；可再次提交检查。')
+                    self.event(account.email, 'login_review', '登录检查中断，等待重新检查。')
+                self.ledger.finish_job(job['id'], 'review')
+            elif job['kind'] == 'activation' and row['activation_status'] == 'review':
+                self.ledger.finish_job(job['id'], 'review')
+            else:
+                self.ledger.finish_job(job['id'], 'done')
+        finally:
+            with self.lock:
+                self.background_engines.pop(job['id'], None)
+                self.background_engine = next((item[0] for item in self.background_engines.values()), None)
+                if job['kind'] == 'intake' and self.intake_active and not self.ledger.has_active_intake():
+                    self.intake_active = False
+                    self.event('', 'finished', '本轮邮箱检查与入池已结束。')
+        return engine.runtime_error
 
     def human_candidates(self):
         return self.ledger.human_candidates()
@@ -293,10 +362,10 @@ class Service:
         return token
 
     def running(self):
-        return self.worker_active
+        return self.worker_active or self.intake_active
 
     def launch_worker(self, engine, operation, work):
-        """Call with self.lock held; one worker owns all browser automation."""
+        """Call with self.lock held; reserve a browser slot for the manual worker."""
         self.engine, self.operation, self.base_operation = engine, operation, operation
         self.worker_active = True
         self.worker = threading.Thread(target=self.work_loop, args=(work,), daemon=True)
@@ -326,7 +395,7 @@ class Service:
 
     def work_loop(self, work):
         try:
-            with self.browser_lock:
+            with self.browser_slots:
                 work()
             while True:
                 self.drain_human()
@@ -361,13 +430,17 @@ class Service:
                 row['activation_label'] = ACT_LABELS[row['activation_status']]
                 row['login_label'] = LOGIN_LABELS[row['login_status']]
                 row['followup_label'] = FOLLOWUP_LABELS[row['followup_status']]
+            active = self.engine if self.engine and self.engine.current else next(
+                (engine for engine, kind in self.background_engines.values()
+                 if kind == 'intake' and engine.current), None)
             return {'demo': self.demo, 'running': self.running(), 'importing': self.importing,
                     'tvb_password': TVB_PASSWORD,
                     'mail_opening': self.mail_opening,
-                    'operation': self.operation,
-                    'paused': bool(self.engine and self.engine.control.pause.is_set()),
-                    'current': self.engine.current if self.engine else None,
-                    'current_activity': self.engine.activity if self.engine else '',
+                    'operation': self.operation or ('register' if self.intake_active else None),
+                    'paused': self.intake_control.pause.is_set() if self.intake_active else bool(
+                        self.engine and self.engine.control.pause.is_set()),
+                    'current': active.current if active else None,
+                    'current_activity': active.activity if active else '',
                     'background_jobs': self.ledger.job_counts(),
                     'queue': self.queue_snapshot(),
                     'members': self.ledger.operator_stats(),
@@ -376,11 +449,14 @@ class Service:
     def queue_snapshot(self):
         with self.lock:
             queue = self.ledger.queue_snapshot()
-            if self.background_engine and self.background_engine.current:
-                for item in queue['running']:
-                    if (item['mode'] == 'background'
-                            and item['email'] == self.background_engine.current):
-                        item['detail'] = self.background_engine.activity
+            active_engines = [engine for engine, _kind in self.background_engines.values()]
+            if self.background_engine and self.background_engine not in active_engines:
+                active_engines.append(self.background_engine)
+            for engine in active_engines:
+                if engine.current:
+                    for item in queue['running']:
+                        if item['mode'] == 'background' and item['email'] == engine.current:
+                            item['detail'] = engine.activity
             if self.engine and self.engine.current:
                 row = self.ledger.get(self.engine.current)
                 if row:
@@ -522,16 +598,15 @@ class Service:
                 if missing_credentials:
                     raise ValueError('账号只有进度记录，尚未加载邮箱凭据。请导入完整的“邮箱----邮箱密码----Client ID----刷新令牌”后再开始。')
                 raise ValueError('当前账号状态不适合此操作；已提交的账号不会再次注册，可尝试“继续待激活账号”。')
-            runtime_factory = DemoRuntime if self.demo else lambda: BrowserRuntime(headless=True)
-            engine = Engine(self.ledger, self.event, runtime_factory)
-            operation = 'activation' if mode == 'activation' else 'register'
             if mode == 'new':
-                work = lambda: engine.queue_usable_mailboxes(accounts, between_accounts=self.drain_human)
+                self.intake_control = Control()
+                self.ledger.enqueue_intake_batch([account.email for account in accounts])
+                self.intake_active = True
             else:
-                work = lambda: engine.run(accounts, password, mode='activation', timeout=timeout,
-                                          interval=.3 if self.demo else 20,
-                                          between_accounts=self.drain_human)
-            self.launch_worker(engine, operation, work)
+                self.activation_timeout = timeout
+                for account in accounts:
+                    self.ledger.enqueue_job(account.email, 'activation')
+            self.jobs_wake.set()
             action = '邮箱检查与入池' if mode == 'new' else '激活检查'
             self.event('', 'started', f'已开始 {len(accounts)} 个账号的{action}。' +
                        ('当前为模拟演示。' if self.demo else ''))
@@ -584,10 +659,10 @@ class Service:
                 raise ValueError('该账号当前不处于待人机验证状态，或已有提交记录。')
             if not self.demo and not self.cdp_endpoint:
                 raise ValueError('请通过 start.command 重新打开同窗口控制面板。')
-            if key in self.pending_human or (self.running() and self.operation == 'human'
+            if key in self.pending_human or (self.worker_active and self.operation == 'human'
                                              and self.engine.current == account.email):
                 return {'queued': True}
-            queued = self.running()
+            queued = self.worker_active
             self.pending_human.append(key)
             self.event(account.email, 'human_queued', '已加入串行人机验证队列；轮到此账号时打开注册页。')
             if not queued:
@@ -646,7 +721,7 @@ class Service:
         with self.lock:
             if action == 'clear_credentials':
                 if (self.running() or self.importing or self.mail_opening
-                        or self.background_engine or self.human_sessions.active_count()):
+                        or self.background_engines or self.human_sessions.active_count()):
                     raise ValueError('请等待后台检查和人工认证结束后再删除凭据。')
                 self.ledger.clear_accounts()
                 self.credentials.clear()
@@ -668,27 +743,49 @@ class Service:
                 count = self.ledger.confirm_manual_activation(emails)
                 self.event('', 'activation_confirmed', f'用户确认 {count} 个账号已手动激活。')
                 return {'count': count}
-            if not self.running() or not self.engine:
+            if not self.running():
                 raise ValueError('没有正在运行的任务。')
-            control = self.engine.control
+            control = self.engine.control if self.worker_active and self.engine else None
             if action == 'pause':
-                control.pause.set()
+                if self.intake_active:
+                    self.intake_control.pause.set()
+                if control:
+                    control.pause.set()
             elif action == 'resume':
-                control.pause.clear()
+                self.intake_control.pause.clear()
+                if control:
+                    control.pause.clear()
+                self.jobs_wake.set()
             elif action == 'stop':
-                control.stop.set()
-                control.pause.clear()
+                if self.intake_active:
+                    self.intake_control.stop.set()
+                    self.intake_control.pause.clear()
+                    cancelled = self.ledger.cancel_queued_intake()
+                    if not self.ledger.has_active_intake():
+                        self.intake_active = False
+                    self.event('', 'stopped', f'已取消 {cancelled} 个待执行的邮箱入池任务。')
+                if control:
+                    control.stop.set()
+                    control.pause.clear()
+                self.jobs_wake.set()
             elif action == 'skip':
-                if not self.engine.current:
+                active = self.engine if control and self.engine.current else next(
+                    (engine for engine, kind in self.background_engines.values()
+                     if kind == 'intake' and engine.current), None)
+                if not active:
                     raise ValueError('当前没有可跳过的账号。')
-                control.skip.set()
-                control.pause.clear()
+                active.control.skip.set()
+                active.control.pause.clear()
             elif action == 'focus':
+                if not control:
+                    raise ValueError('当前没有可显示的手动任务浏览器。')
                 control.focus.set()
             elif action == 'demo_continue' and self.demo:
+                if not control:
+                    raise ValueError('当前没有手动认证任务。')
                 control.demo_continue.set()
             elif action == 'confirm_success':
-                email = self.engine.current
+                email = self.engine.current if control else None
                 if not email or self.ledger.get(email)['status'] != 'review' or payload.get('confirmed') is not True:
                     raise ValueError('仅能确认当前等待核对的账号。')
                 self.ledger.progress(email, activation='activated')
@@ -1150,7 +1247,7 @@ def main():
             human_server.shutdown()
             human_thread.join(timeout=5)
             human_server.server_close()
-        if service.running():
+        if service.worker_active and service.engine:
             service.engine.control.stop.set()
             service.engine.control.pause.clear()
             service.worker.join(timeout=60)

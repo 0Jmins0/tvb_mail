@@ -27,8 +27,9 @@ class ServerTests(unittest.TestCase):
 
     def tearDown(self):
         if self.service.running():
-            self.service.engine.control.stop.set()
-            self.service.worker.join(3)
+            self.service.action('stop', {})
+            if self.service.worker:
+                self.service.worker.join(3)
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(2)
@@ -295,7 +296,7 @@ class ServerTests(unittest.TestCase):
         email = 'test@example.com'
         self.ledger.progress(email, mail='usable', registration='confirmed', activation='activated')
 
-        def interrupted_check(engine, accounts, stage, password, interval=0):
+        def interrupted_check(engine, accounts, stage, password, interval=0, activation_timeout=30):
             self.assertEqual(stage, 'login')
             self.ledger.progress(email, login='checking')
             engine.runtime_error = True
@@ -347,7 +348,7 @@ class ServerTests(unittest.TestCase):
                 registration_status='confirmed',activation_status='awaiting_email',submitted_at=?
                 WHERE email=?''', (stamp, email))
 
-        def interrupted_check(engine, accounts, stage, password, interval=0):
+        def interrupted_check(engine, accounts, stage, password, interval=0, activation_timeout=30):
             self.assertEqual(stage, 'activation')
             self.ledger.progress(email, activation='link_opened')
             engine.runtime_error = True
@@ -553,7 +554,9 @@ class ServerTests(unittest.TestCase):
                 break
             time.sleep(.03)
         self.assertEqual(self.ledger.get('test@example.com')['status'], 'human')
-        self.service.worker.join(4)
+        deadline = time.monotonic()+4
+        while time.monotonic()<deadline and self.service.running():
+            time.sleep(.03)
         self.assertEqual(self.ledger.get('test@example.com')['status'], 'human')
         self.assertEqual(self.ledger.get('test@example.com')['registration_status'], 'not_started')
         self.assertIsNone(self.ledger.get('test@example.com')['submitted_at'])
@@ -577,6 +580,59 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(self.ledger.get('test@example.com')['followup_status'], 'done')
         self.assertEqual(self.request('/api/start', {'authorized':True})[0], 400)
+
+    def test_two_browser_workers_take_one_queue_and_activation_waits_for_intake(self):
+        emails = ['test@example.com', 'second@example.com', 'registered@example.com']
+        text = '\n'.join(ROW.replace('test@example.com', email) for email in emails)
+        self.assertEqual(self.request('/api/import', {'text':text})[0], 200)
+        self.ledger.set(emails[2], 'awaiting_email', submitted_at=now())
+        self.ledger.progress(emails[2], mail='usable', registration='confirmed', activation='awaiting_email')
+        active = set()
+        lock = threading.Lock()
+        both_started = threading.Event()
+        release = threading.Event()
+
+        def hold_intake(engine, accounts, between_accounts=None):
+            email = accounts[0].email
+            engine.current = email
+            engine.activity = '正在检查邮箱是否可用。'
+            with lock:
+                active.add(email)
+                if len(active) == 2:
+                    both_started.set()
+            release.wait(3)
+            engine.ledger.progress(email, mail='usable')
+            engine.ledger.set(email, 'human', '邮箱可用，已进入成员领取池。')
+            engine.current = None
+
+        try:
+            with patch('app.Engine.queue_usable_mailboxes', hold_intake):
+                status, body, _ = self.request('/api/start',
+                    {'authorized':True, 'emails':emails[:2]})
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body)['count'], 2)
+                self.assertTrue(both_started.wait(3))
+                queue = self.service.queue_snapshot()
+                self.assertEqual({item['email'] for item in queue['running'] if item['kind'] == 'intake'},
+                                 set(emails[:2]))
+                self.ledger.enqueue_job(emails[2], 'activation')
+                self.service.jobs_wake.set()
+                self.assertEqual(self.ledger.db.execute(
+                    "SELECT state FROM jobs WHERE email=? AND kind='activation'", (emails[2],)).fetchone()[0],
+                    'queued')
+                self.assertTrue(self.service.running())
+        finally:
+            release.set()
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline and self.service.running():
+            time.sleep(.02)
+        self.assertFalse(self.service.running())
+        self.assertEqual({row['status'] for row in self.ledger.rows() if row['email'] in emails[:2]},
+                         {'human'})
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline and self.ledger.get(emails[2])['status'] != 'success':
+            time.sleep(.02)
+        self.assertEqual(self.ledger.get(emails[2])['status'], 'success')
 
     def test_two_operators_receive_distinct_human_links(self):
         second = ROW.replace('test@example.com','second@example.com')
@@ -626,19 +682,18 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.ledger.get(claims['bob']['email'])['status'], 'authenticating')
         self.assertEqual(self.request('/api/state', token=False, headers={'Cookie':cookies['alice']})[0], 200)
 
-    def test_human_link_queues_behind_active_account(self):
+    def test_human_link_starts_after_pool_assignment(self):
         second = ROW.replace('test@example.com', 'second@example.com')
         self.request('/api/import', {'text':ROW + '\n' + second})
         self.assertEqual(self.request('/api/start', {'authorized':True})[0], 200)
         deadline = time.monotonic() + 4
         while time.monotonic() < deadline:
-            if self.ledger.get('test@example.com')['status'] == 'human' and self.service.running():
+            if self.ledger.get('test@example.com')['status'] == 'human':
                 break
             time.sleep(.02)
-        self.assertTrue(self.service.running())
         status, body, _ = self.request('/api/resume-human', {'email':'test@example.com'})
         self.assertEqual(status, 200)
-        self.assertTrue(json.loads(body)['queued'])
+        self.assertFalse(json.loads(body)['queued'])
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             if self.service.operation == 'human' and self.service.engine.current == 'test@example.com':

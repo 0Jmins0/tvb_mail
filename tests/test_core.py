@@ -349,19 +349,21 @@ class CoreTests(unittest.TestCase):
                      'https://id.tvb.com/logout']:
             self.assertFalse(valid_link(link), link)
 
-    def test_new_link_excludes_history_and_wrong_dates(self):
+    def test_new_link_uses_latest_mail_without_submission_date_cutoff(self):
         current = datetime.now(TZ)
         link = 'https://id.tvb.com/tc/email/verify/abc'
         msg = {'subject':'TVB 會員賬戶確認電郵','date':current.strftime('%Y/%m/%d %H:%M'),'preview':link}
-        self.assertEqual(new_link([msg], set(), current.isoformat(), current), link)
-        self.assertIsNone(new_link([msg], {link}, current.isoformat(), current))
-        self.assertIsNone(new_link([dict(msg, subject='Other')], set(), current.isoformat(), current))
-        self.assertIsNone(new_link([dict(msg, date=(current-timedelta(days=1)).strftime('%Y/%m/%d %H:%M'))], set(), current.isoformat(), current))
-        old_start = current - timedelta(days=4)
-        old_message = dict(msg, date=(old_start+timedelta(minutes=1)).strftime('%Y/%m/%d %H:%M'))
-        self.assertEqual(new_link([old_message], set(), old_start.isoformat(), current), link)
+        self.assertEqual(new_link([msg], set()), link)
+        self.assertIsNone(new_link([msg], {link}))
+        self.assertIsNone(new_link([dict(msg, subject='Other')], set()))
+        old_message = dict(msg, date=(current-timedelta(days=1)).strftime('%Y/%m/%d %H:%M'))
+        self.assertEqual(new_link([old_message], set()), link)
+        newer = dict(msg, preview='https://id.tvb.com/tc/email/verify/newer')
+        self.assertEqual(new_link([old_message, newer], set()), newer['preview'])
+        self.assertEqual(new_link([dict(msg, date=''), old_message], set()), link)
+        self.assertEqual(new_link([msg, newer], set()), link)
         with self.assertRaises(ValueError):
-            new_link([msg,dict(msg,preview='https://id.tvb.com/tc/email/verify/another')], set(), current.isoformat(), current)
+            new_link([dict(msg,preview=link + ' https://id.tvb.com/tc/email/verify/another')], set())
 
     def test_duplicate_submission_guard_survives_restart(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -446,6 +448,24 @@ class CoreTests(unittest.TestCase):
                              ['mail', 'registration', 'activation', 'login'])
             self.assertEqual([ledger.pop_job()['kind'] for _ in accounts],
                              ['mail', 'registration', 'activation', 'login'])
+            ledger.close()
+
+    def test_one_queue_assigns_distinct_intake_jobs_before_activation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Ledger(Path(directory)/'tasks.db')
+            accounts, _ = parse_accounts('\n'.join(
+                ROW.replace('person@', f'person{i}@') for i in range(2)))
+            ledger.import_accounts(accounts)
+            ledger.enqueue_job(accounts[0].email, 'activation')
+            ledger.enqueue_intake_batch([account.email for account in accounts])
+            first = ledger.pop_job(intake_only=True)
+            second = ledger.pop_job(intake_only=True)
+            self.assertEqual((first['kind'], second['kind']), ('intake', 'intake'))
+            self.assertNotEqual(first['email'], second['email'])
+            self.assertIsNone(ledger.pop_job(intake_only=True))
+            self.assertIsNone(ledger.pop_job())
+            ledger.finish_job(first['id'])
+            self.assertEqual(ledger.pop_job()['kind'], 'activation')
             ledger.close()
 
     def test_finished_login_check_remains_visible_in_queue_snapshot(self):
