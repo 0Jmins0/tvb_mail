@@ -30,6 +30,7 @@ CHECK_STAGES = ('mail', 'registration', 'activation', 'login')
 LINK_PAGE_SIZES = (200, 500, 1000)
 LINK_SESSION_TTL = 900
 ACTIVATION_RETRY_SECONDS = max(30, int(os.environ.get('TVB_ACTIVATION_RETRY_SECONDS', '300')))
+INTAKE_RETRY_SECONDS = max(60, int(os.environ.get('TVB_INTAKE_RETRY_SECONDS', '600')))
 
 
 def prerequisite_error(row, stage):
@@ -151,10 +152,11 @@ class Service:
                         pass
                     runtime = None
                 if job:
-                    self.ledger.finish_job(job['id'], 'review')
                     if job['kind'] == 'intake':
-                        self.intake_control.stop.set()
-                        self.ledger.cancel_queued_intake()
+                        self.ledger.defer_queued_intake(INTAKE_RETRY_SECONDS)
+                        self.ledger.finish_job(job['id'], 'queued', delay=INTAKE_RETRY_SECONDS)
+                    else:
+                        self.ledger.finish_job(job['id'], 'review')
                 self.event('', 'error', '后台检查中断；详细异常已隐藏。')
                 self.jobs_stop.wait(1)
             finally:
@@ -198,10 +200,10 @@ class Service:
         try:
             if job['kind'] == 'intake':
                 engine.queue_usable_mailboxes([account])
-                if engine.batch_halted and not self.intake_control.stop.is_set():
-                    self.intake_control.stop.set()
-                    cancelled = self.ledger.cancel_queued_intake()
-                    self.event('', 'error', f'邮箱检查遇到全批次错误，已停止剩余 {cancelled} 个任务。')
+                if engine.batch_halted:
+                    self.ledger.defer_queued_intake(INTAKE_RETRY_SECONDS)
+                    self.event('', 'intake_retry',
+                               f'邮箱工具限制访问或浏览器异常；入池任务保留，{INTAKE_RETRY_SECONDS // 60} 分钟后重试。')
             else:
                 engine.check([account], job['kind'], TVB_PASSWORD, interval=0,
                              activation_timeout=self.activation_timeout)
@@ -209,7 +211,8 @@ class Service:
             if self.jobs_stop.is_set():
                 self.ledger.finish_job(job['id'], 'queued' if job['kind'] == 'intake' else 'review')
             elif job['kind'] == 'intake':
-                self.ledger.finish_job(job['id'], 'review' if engine.runtime_error else 'done')
+                self.ledger.finish_job(job['id'], 'queued' if engine.batch_halted else 'done',
+                                       delay=INTAKE_RETRY_SECONDS if engine.batch_halted else 0)
             elif (job['kind'] == 'activation' and row['status'] == 'awaiting_email'
                   and row['activation_status'] in ('awaiting_email', 'link_found', 'link_opened')):
                 self.ledger.finish_job(job['id'], 'queued', delay=ACTIVATION_RETRY_SECONDS)
@@ -433,6 +436,12 @@ class Service:
             active = self.engine if self.engine and self.engine.current else next(
                 (engine for engine, kind in self.background_engines.values()
                  if kind == 'intake' and engine.current), None)
+            activity = active.activity if active else ''
+            if not activity and self.intake_active:
+                next_run = self.ledger.next_intake_run_after()
+                if next_run and next_run > time.time():
+                    minutes = max(1, int((next_run - time.time() + 59) // 60))
+                    activity = f'邮箱工具暂时限制访问，约 {minutes} 分钟后恢复入池'
             return {'demo': self.demo, 'running': self.running(), 'importing': self.importing,
                     'tvb_password': TVB_PASSWORD,
                     'mail_opening': self.mail_opening,
@@ -440,7 +449,7 @@ class Service:
                     'paused': self.intake_control.pause.is_set() if self.intake_active else bool(
                         self.engine and self.engine.control.pause.is_set()),
                     'current': active.current if active else None,
-                    'current_activity': active.activity if active else '',
+                    'current_activity': activity,
                     'background_jobs': self.ledger.job_counts(),
                     'queue': self.queue_snapshot(),
                     'members': self.ledger.operator_stats(),

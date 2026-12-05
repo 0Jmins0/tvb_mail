@@ -374,6 +374,7 @@ class Engine:
         self.current = None
         self.activity = ''
         self.runtime_error = False
+        self.batch_halted = False
 
     def announce(self, email, status, message):
         self.activity = message
@@ -587,9 +588,11 @@ class Engine:
                     except TaskIssue as exc:
                         value = 'blocked' if re.search(r'封禁|失效|无效|過期|过期', str(exc)) else 'error'
                         self.ledger.progress(account.email, mail=value)
-                        self.update(account.email, 'failed', str(exc))
+                        note = ('邮箱工具限制访问，已安排稍后重试。' if exc.halt_batch else str(exc))
+                        self.update(account.email, 'failed', note)
                         if exc.halt_batch:
                             self.batch_halted = True
+                            self.runtime_error = True
                             break
                     except Exception:
                         self.batch_halted = True

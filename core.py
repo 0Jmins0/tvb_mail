@@ -679,9 +679,20 @@ class Ledger:
         with self.lock, self.db:
             return self.db.execute("DELETE FROM jobs WHERE kind='intake' AND state='queued'").rowcount
 
+    def defer_queued_intake(self, delay):
+        until = time.time() + delay
+        with self.lock, self.db:
+            return self.db.execute("""UPDATE jobs SET run_after=MAX(run_after,?)
+                WHERE kind='intake' AND state='queued'""", (until,)).rowcount
+
     def has_active_intake(self):
         with self.lock:
             return bool(self.db.execute("SELECT 1 FROM jobs WHERE kind='intake' AND state IN ('queued','running') LIMIT 1").fetchone())
+
+    def next_intake_run_after(self):
+        with self.lock:
+            return self.db.execute("""SELECT MIN(run_after) FROM jobs
+                WHERE kind='intake' AND state='queued'""").fetchone()[0]
 
     def pop_job(self, intake_only=False):
         with self.lock, self.db:
@@ -728,7 +739,8 @@ class Ledger:
             waiting = [dict(row) for row in self.db.execute('''SELECT t.rowid AS number,j.email,j.kind,j.state,
                 t.activation_status,
                 j.run_after,NULL AS owner,'background' AS mode FROM jobs j JOIN tasks t ON t.email=j.email
-                WHERE j.state='queued' ORDER BY CASE WHEN j.run_after<=? THEN 0 ELSE 1 END,
+                WHERE j.state='queued' ORDER BY CASE WHEN j.kind='intake' THEN -1
+                    WHEN j.run_after<=? THEN 0 ELSE 1 END,
                     j.priority,j.run_after,j.id LIMIT ?''', (time.time(), limit))]
             recent_login = [dict(row) for row in self.db.execute('''SELECT t.rowid AS number,
                 j.email,j.state,j.run_after AS finished_at,t.login_status,t.note

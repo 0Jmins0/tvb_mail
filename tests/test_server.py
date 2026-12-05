@@ -634,6 +634,52 @@ class ServerTests(unittest.TestCase):
             time.sleep(.02)
         self.assertEqual(self.ledger.get(emails[2])['status'], 'success')
 
+    def test_site_limit_defers_remaining_intake_instead_of_dropping_queue(self):
+        emails = ['test@example.com', 'second@example.com', 'third@example.com']
+        self.assertEqual(self.request('/api/import', {'text':'\n'.join(
+            ROW.replace('test@example.com', email) for email in emails)})[0], 200)
+        other_started = threading.Event()
+        release = threading.Event()
+
+        def limited_intake(engine, accounts, between_accounts=None):
+            email = accounts[0].email
+            engine.current = email
+            if email == emails[0]:
+                other_started.wait(3)
+                engine.ledger.progress(email, mail='error')
+                engine.ledger.set(email, 'failed', '网站拒绝访问或限制请求。')
+                engine.batch_halted = True
+                engine.runtime_error = True
+            else:
+                other_started.set()
+                release.wait(3)
+                engine.ledger.progress(email, mail='usable')
+                engine.ledger.set(email, 'human')
+            engine.current = None
+
+        try:
+            with patch('app.Engine.queue_usable_mailboxes', limited_intake):
+                self.assertEqual(self.request('/api/start', {'authorized':True})[0], 200)
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline:
+                    waiting = self.ledger.db.execute("""SELECT COUNT(*) FROM jobs
+                        WHERE kind='intake' AND state='queued' AND run_after>?""",
+                        (time.time() + 30,)).fetchone()[0]
+                    if waiting >= 2:
+                        break
+                    time.sleep(.02)
+                self.assertGreaterEqual(waiting, 2)
+                self.assertTrue(self.service.running())
+                self.assertEqual(self.service.queue_snapshot()['waiting'][0]['kind'], 'intake')
+        finally:
+            release.set()
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            if not any(item['kind'] == 'intake' for item in self.service.queue_snapshot()['running']):
+                break
+            time.sleep(.02)
+        self.assertIn('分钟后恢复入池', self.service.snapshot()['current_activity'])
+
     def test_two_operators_receive_distinct_human_links(self):
         second = ROW.replace('test@example.com','second@example.com')
         self.request('/api/import', {'text':ROW + '\n' + second})
