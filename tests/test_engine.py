@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from automation import BrowserTask, Engine, LOGIN_URL, TaskIssue
+from automation import BrowserTask, Engine, LOGIN_URL, MAIL_URL, TaskIssue, guard
 from core import Ledger, now, parse_accounts
 
 
@@ -117,6 +117,21 @@ class LoginRedirectTests(unittest.TestCase):
         with patch('automation.guard', return_value='其他页面'):
             self.assertFalse(task.check_login('password'))
 
+
+class GuardTests(unittest.TestCase):
+    def test_mail_preview_does_not_trigger_site_limit(self):
+        page = Mock(url=MAIL_URL)
+        page.locator.return_value.inner_text.return_value = '收件箱 Access denied'
+        page.locator.return_value.evaluate.return_value = '收件箱 导入邮箱 刷新邮件'
+        self.assertEqual(guard(page), '收件箱 Access denied')
+
+    def test_real_mail_page_error_still_stops_batch(self):
+        page = Mock(url=MAIL_URL)
+        page.locator.return_value.inner_text.return_value = 'Access denied'
+        page.locator.return_value.evaluate.return_value = 'Access denied'
+        with self.assertRaises(TaskIssue) as context:
+            guard(page)
+        self.assertTrue(context.exception.halt_batch)
 
 class EngineTests(unittest.TestCase):
     def setUp(self):

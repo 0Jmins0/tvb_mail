@@ -65,7 +65,22 @@ class Control:
 
 def guard(page):
     text = page.locator('body').inner_text(timeout=10000)
-    if re.search(r'automated (?:traffic|requests)|unusual traffic|access denied|too many requests|访问被拒绝|訪問被拒絕', text, re.I):
+    pattern = r'automated (?:traffic|requests)|unusual traffic|access denied|too many requests|访问被拒绝|訪問被拒絕'
+    check_text = text
+    if re.search(pattern, text, re.I) and urlsplit(page.url).hostname == 'app.wyx66.com':
+        # Mail previews are user data; a message can mention access denied without
+        # the mailbox tool itself denying access.
+        check_text = page.locator('body').evaluate('''body => {
+          const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+          const visible = [];
+          while (walker.nextNode()) {
+            const parent = walker.currentNode.parentElement;
+            if (parent && !parent.closest('.email-list-item'))
+              visible.push(walker.currentNode.textContent);
+          }
+          return visible.join(' ');
+        }''')
+    if re.search(pattern, check_text, re.I):
         raise TaskIssue('网站拒绝访问或限制请求，整批已停止。', halt_batch=True)
     return text
 
