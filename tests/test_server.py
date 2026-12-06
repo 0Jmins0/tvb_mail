@@ -367,6 +367,26 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.ledger.get(email)['activation_status'], 'link_opened')
         self.assertEqual(self.ledger.queue_snapshot()['waiting'][0]['number'], 1)
 
+    def test_activation_runtime_error_is_visible_and_retried(self):
+        self.service.jobs_pause.set()
+        self.request('/api/import', {'text': ROW})
+        email = 'test@example.com'
+        self.ledger.set(email, 'awaiting_email', submitted_at=now())
+        self.ledger.progress(email, mail='usable', registration='confirmed',
+                             activation='awaiting_email')
+        self.ledger.enqueue_job(email, 'activation')
+        job = self.ledger.pop_job()
+        fake_engine = Mock(runtime_error=True)
+        with patch('app.Engine', return_value=fake_engine):
+            self.service.run_job(job, lambda: None)
+        row = self.ledger.get(email)
+        queued = self.ledger.db.execute('SELECT state,run_after FROM jobs WHERE id=?',
+                                        (job['id'],)).fetchone()
+        self.assertEqual((row['activation_status'], queued['state']),
+                         ('awaiting_email', 'queued'))
+        self.assertIn('检查中断', row['note'])
+        self.assertGreater(queued['run_after'], time.time())
+
     def test_old_opened_activation_link_remains_in_retry_queue(self):
         self.request('/api/import', {'text':ROW})
         email = 'test@example.com'

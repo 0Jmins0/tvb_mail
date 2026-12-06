@@ -216,6 +216,16 @@ class Service:
             elif job['kind'] == 'intake':
                 self.ledger.finish_job(job['id'], 'queued' if engine.batch_halted else 'done',
                                        delay=INTAKE_RETRY_SECONDS if engine.batch_halted else 0)
+            elif engine.runtime_error and job['kind'] == 'activation':
+                if row['activation_status'] in ('activated', 'verified'):
+                    if row['login_status'] != 'success':
+                        self.ledger.enqueue_login_followup(account.email)
+                    self.ledger.finish_job(job['id'])
+                else:
+                    self.ledger.note(account.email,
+                                     '本轮浏览器或邮箱工具检查中断；未判定激活失败，稍后自动重试。')
+                    self.ledger.finish_job(job['id'], 'queued', delay=ACTIVATION_RETRY_SECONDS)
+                    self.event(account.email, 'activation_retry', '激活检查中断，已安排自动复查。')
             elif (job['kind'] == 'activation' and row['status'] == 'awaiting_email'
                   and row['activation_status'] in ('awaiting_email', 'link_found', 'link_opened')):
                 self.ledger.finish_job(job['id'], 'queued', delay=ACTIVATION_RETRY_SECONDS)
